@@ -28,6 +28,28 @@ go.work.sum
 # env file
 .env
 
+# Generated local lab material, including private keys (never commit)
+/lab/generated/
+
+# Local database files and SQLite sidecars
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite3
+*.sqlite3-journal
+*.sqlite3-wal
+*.sqlite3-shm
+
+# Build outputs, including extensionless Unix binaries
+/bin/
+/dist/
+/tlswatch
+
 # Editor/IDE
 # .idea/
 # .vscode/
