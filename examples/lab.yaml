@@ -1,0 +1,34 @@
+# Lab profile for `tlswatch validate` and `tlswatch check`. Generate material
+# first with `go run ./cmd/labcerts`, then start the lab server with mTLS:
+#
+#   go run ./cmd/labserver -client-ca lab/generated/ca.pem
+#
+# Relative paths are resolved from this file's directory. The client sends its
+# chain (leaf + intermediate) because the server trusts only the root.
+version: 1
+endpoints:
+  - name: lab-mtls
+    address: "127.0.0.1:8443"
+    server_name: localhost
+    timeout: 5s
+    alpn: [http/1.1]
+    trust:
+      ca_file: ../lab/generated/ca.pem
+    client_certificate:
+      cert_file: ../lab/generated/client-chain.pem
+      key_file: ../lab/generated/client-key.pem
+    http:
+      path: /healthz
+      expect_status: 200
+    policy:
+      min_tls_version: "1.3"
+      min_remaining_validity: 1h
+      expected_alpn: http/1.1
+      allowed_cipher_suites:
+        - TLS_AES_128_GCM_SHA256
+        - TLS_AES_256_GCM_SHA384
+        - TLS_CHACHA20_POLY1305_SHA256
+      require_forward_secrecy: true
+      max_handshake_duration: 2s
+      allowed_public_key_algorithms: [ECDSA]
+      require_sent_intermediates: true

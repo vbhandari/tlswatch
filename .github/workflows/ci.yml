@@ -46,3 +46,21 @@ jobs:
         run: go vet ./...
       - name: Test generator and CLI
         run: go test -count=1 -v ./...
+      - name: Produce test JSON and lab report
+        if: always()
+        env:
+          TLSWATCH_ARTIFACT_DIR: ${{ runner.temp }}/tlswatch-artifacts
+        run: |
+          New-Item -ItemType Directory -Force $env:TLSWATCH_ARTIFACT_DIR | Out-Null
+          go test -count=1 -json ./... > (Join-Path $env:TLSWATCH_ARTIFACT_DIR 'go-test.json')
+          exit $LASTEXITCODE
+      # Artifacts hold Go test events and a JSON report from disposable lab
+      # certificates; no private keys are written to this directory.
+      - name: Upload test and report artifacts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tlswatch-${{ matrix.os }}
+          path: ${{ runner.temp }}/tlswatch-artifacts
+          if-no-files-found: error
+          retention-days: 14

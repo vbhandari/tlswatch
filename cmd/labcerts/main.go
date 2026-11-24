@@ -44,7 +44,7 @@ func run(args []string, stdout, stderr io.Writer) error {
 	if err := generate(*out, time.Now()); err != nil {
 		return err
 	}
-	_, err := fmt.Fprintf(stdout, "Created disposable CA and localhost server certificate in %s\nDo not install this CA into OS trust or commit private keys.\n", *out)
+	_, err := fmt.Fprintf(stdout, "Created disposable root CA, intermediate CA, localhost server, client, and invalid-chain fixture certificates in %s\nDo not install this CA into OS trust or commit private keys.\n", *out)
 	return err
 }
 
@@ -76,88 +76,166 @@ func generate(out string, now time.Time) error {
 	return nil
 }
 
-func writeCertificates(out string, now time.Time) error {
-	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+// fixturesDir holds deliberately invalid chains that verifiers must reject.
+const fixturesDir = "fixtures"
+
+type material struct {
+	cert *x509.Certificate
+	der  []byte
+	key  *ecdsa.PrivateKey
+}
+
+func issue(tmpl *x509.Certificate, parent *material) (*material, error) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
-		return fmt.Errorf("generate CA key: %w", err)
+		return nil, fmt.Errorf("generate %q key: %w", tmpl.Subject.CommonName, err)
 	}
-	serverKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if tmpl.SerialNumber, err = serialNumber(); err != nil {
+		return nil, err
+	}
+	issuerCert, issuerKey := tmpl, key
+	if parent != nil {
+		issuerCert, issuerKey = parent.cert, parent.key
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, issuerCert, &key.PublicKey, issuerKey)
 	if err != nil {
-		return fmt.Errorf("generate server key: %w", err)
+		return nil, fmt.Errorf("create %q certificate: %w", tmpl.Subject.CommonName, err)
 	}
-	caSerial, err := serialNumber()
+	cert, err := x509.ParseCertificate(der)
 	if err != nil {
-		return err
+		return nil, fmt.Errorf("parse %q certificate: %w", tmpl.Subject.CommonName, err)
 	}
-	serverSerial, err := serialNumber()
-	if err != nil {
-		return err
-	}
-	ca := &x509.Certificate{
-		SerialNumber:          caSerial,
-		Subject:               pkix.Name{CommonName: "TLS Watch disposable lab CA"},
+	return &material{cert: cert, der: der, key: key}, nil
+}
+
+func caTemplate(name string, now time.Time, maxPathLen int) *x509.Certificate {
+	return &x509.Certificate{
+		Subject:               pkix.Name{CommonName: name},
 		NotBefore:             now.Add(-5 * time.Minute),
 		NotAfter:              now.Add(24 * time.Hour),
 		IsCA:                  true,
 		BasicConstraintsValid: true,
-		MaxPathLen:            0,
-		MaxPathLenZero:        true,
+		MaxPathLen:            maxPathLen,
+		MaxPathLenZero:        maxPathLen == 0,
 		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
 	}
-	server := &x509.Certificate{
-		SerialNumber:          serverSerial,
-		Subject:               pkix.Name{CommonName: "TLS Watch localhost lab server"},
+}
+
+func leafTemplate(name string, now time.Time, usage x509.ExtKeyUsage) *x509.Certificate {
+	tmpl := &x509.Certificate{
+		Subject:               pkix.Name{CommonName: name},
 		NotBefore:             now.Add(-5 * time.Minute),
 		NotAfter:              now.Add(12 * time.Hour),
 		BasicConstraintsValid: true,
 		KeyUsage:              x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		DNSNames:              []string{"localhost"},
-		IPAddresses:           []net.IP{net.ParseIP("127.0.0.1"), net.ParseIP("::1")},
+		ExtKeyUsage:           []x509.ExtKeyUsage{usage},
 	}
-	caDER, err := x509.CreateCertificate(rand.Reader, ca, ca, &caKey.PublicKey, caKey)
+	if usage == x509.ExtKeyUsageServerAuth {
+		tmpl.DNSNames = []string{"localhost"}
+		tmpl.IPAddresses = []net.IP{net.ParseIP("127.0.0.1"), net.ParseIP("::1")}
+	}
+	return tmpl
+}
+
+func writeCertificates(out string, now time.Time) error {
+	// The root may sign one intermediate tier; the intermediate signs leaves only.
+	root, err := issue(caTemplate("TLS Watch disposable lab root CA", now, 1), nil)
 	if err != nil {
-		return fmt.Errorf("create CA certificate: %w", err)
+		return err
 	}
-	serverDER, err := x509.CreateCertificate(rand.Reader, server, ca, &serverKey.PublicKey, caKey)
+	intermediate, err := issue(caTemplate("TLS Watch disposable lab intermediate CA", now, 0), root)
 	if err != nil {
-		return fmt.Errorf("create server certificate: %w", err)
+		return err
 	}
-	for _, cert := range []struct {
-		name string
-		der  []byte
+	server, err := issue(leafTemplate("TLS Watch localhost lab server", now, x509.ExtKeyUsageServerAuth), intermediate)
+	if err != nil {
+		return err
+	}
+	client, err := issue(leafTemplate("TLS Watch disposable lab client", now, x509.ExtKeyUsageClientAuth), intermediate)
+	if err != nil {
+		return err
+	}
+
+	// The intermediate has pathLen 0, so a CA below it makes the chain invalid.
+	subCA, err := issue(caTemplate("TLS Watch pathLen-violating sub-CA", now, 0), intermediate)
+	if err != nil {
+		return err
+	}
+	pathLenLeaf, err := issue(leafTemplate("TLS Watch pathLen-violation server", now, x509.ExtKeyUsageServerAuth), subCA)
+	if err != nil {
+		return err
+	}
+	constrainedTmpl := caTemplate("TLS Watch lab.test-constrained intermediate CA", now, 0)
+	constrainedTmpl.PermittedDNSDomains = []string{"lab.test"}
+	constrainedTmpl.PermittedDNSDomainsCritical = true
+	constrained, err := issue(constrainedTmpl, root)
+	if err != nil {
+		return err
+	}
+	constrainedLeaf, err := issue(leafTemplate("TLS Watch name-constraint-violation server", now, x509.ExtKeyUsageServerAuth), constrained)
+	if err != nil {
+		return err
+	}
+
+	certificates := []struct {
+		name  string
+		chain []*material
 	}{
-		{"ca.pem", caDER},
-		{"server.pem", serverDER},
-	} {
-		if err := writePEM(filepath.Join(out, cert.name), "CERTIFICATE", cert.der, 0644); err != nil {
-			return err
-		}
+		{"ca.pem", []*material{root}},
+		{"intermediate.pem", []*material{intermediate}},
+		{"server.pem", []*material{server}},
+		{"server-chain.pem", []*material{server, intermediate}},
+		{"client.pem", []*material{client}},
+		{"client-chain.pem", []*material{client, intermediate}},
+		{filepath.Join(fixturesDir, "pathlen-chain.pem"), []*material{pathLenLeaf, subCA, intermediate}},
+		{filepath.Join(fixturesDir, "name-constrained-chain.pem"), []*material{constrainedLeaf, constrained}},
 	}
-	for _, key := range []struct {
+	keys := []struct {
 		name string
 		key  *ecdsa.PrivateKey
 	}{
-		{"ca-key.pem", caKey},
-		{"server-key.pem", serverKey},
-	} {
+		{"ca-key.pem", root.key},
+		{"intermediate-key.pem", intermediate.key},
+		{"server-key.pem", server.key},
+		{"client-key.pem", client.key},
+		{filepath.Join(fixturesDir, "pathlen-key.pem"), pathLenLeaf.key},
+		{filepath.Join(fixturesDir, "name-constrained-key.pem"), constrainedLeaf.key},
+	}
+	if err := os.Mkdir(filepath.Join(out, fixturesDir), 0700); err != nil {
+		return fmt.Errorf("create fixtures directory: %w", err)
+	}
+	for _, cert := range certificates {
+		blocks := make([][]byte, 0, len(cert.chain))
+		for _, m := range cert.chain {
+			blocks = append(blocks, m.der)
+		}
+		if err := writePEM(filepath.Join(out, cert.name), "CERTIFICATE", 0644, blocks...); err != nil {
+			return err
+		}
+	}
+	for _, key := range keys {
 		der, err := x509.MarshalPKCS8PrivateKey(key.key)
 		if err != nil {
 			return fmt.Errorf("encode %s: %w", key.name, err)
 		}
-		if err := writePEM(filepath.Join(out, key.name), "PRIVATE KEY", der, 0600); err != nil {
+		if err := writePEM(filepath.Join(out, key.name), "PRIVATE KEY", 0600, der); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func writePEM(path, kind string, der []byte, mode os.FileMode) error {
+func writePEM(path, kind string, mode os.FileMode, blocks ...[]byte) error {
 	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
 	if err != nil {
 		return fmt.Errorf("create %s: %w", path, err)
 	}
-	writeErr := pem.Encode(file, &pem.Block{Type: kind, Bytes: der})
+	var writeErr error
+	for _, der := range blocks {
+		if writeErr = pem.Encode(file, &pem.Block{Type: kind, Bytes: der}); writeErr != nil {
+			break
+		}
+	}
 	closeErr := file.Close()
 	if err := errors.Join(writeErr, closeErr); err != nil {
 		return fmt.Errorf("write %s: %w", path, err)

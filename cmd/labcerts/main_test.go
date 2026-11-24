@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
 	"errors"
@@ -33,6 +34,35 @@ func readCertificate(t *testing.T, dir, name string) *x509.Certificate {
 	return cert
 }
 
+func readChain(t *testing.T, dir, name string) []*x509.Certificate {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(dir, name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var chain []*x509.Certificate
+	for len(data) > 0 {
+		var block *pem.Block
+		block, data = pem.Decode(data)
+		if block == nil || block.Type != "CERTIFICATE" {
+			t.Fatalf("invalid certificate PEM bundle: %s", name)
+		}
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		chain = append(chain, cert)
+	}
+	return chain
+}
+
+func pools(root, intermediate *x509.Certificate) (*x509.CertPool, *x509.CertPool) {
+	roots, intermediates := x509.NewCertPool(), x509.NewCertPool()
+	roots.AddCert(root)
+	intermediates.AddCert(intermediate)
+	return roots, intermediates
+}
+
 func TestGenerateCertificates(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
 	out := filepath.Join(t.TempDir(), "generated")
@@ -40,44 +70,124 @@ func TestGenerateCertificates(t *testing.T) {
 		t.Fatal(err)
 	}
 	entries, err := os.ReadDir(out)
-	if err != nil || len(entries) != 4 {
-		t.Fatalf("expected exactly four files, got %d: %v", len(entries), err)
+	if err != nil || len(entries) != 11 {
+		t.Fatalf("expected ten files and a fixtures directory, got %d: %v", len(entries), err)
+	}
+	fixtures, err := os.ReadDir(filepath.Join(out, "fixtures"))
+	if err != nil || len(fixtures) != 4 {
+		t.Fatalf("expected four fixture files, got %d: %v", len(fixtures), err)
 	}
 	ca := readCertificate(t, out, "ca.pem")
+	intermediate := readCertificate(t, out, "intermediate.pem")
 	server := readCertificate(t, out, "server.pem")
-	if !ca.IsCA || !ca.BasicConstraintsValid || !ca.MaxPathLenZero || ca.MaxPathLen != 0 ||
+	client := readCertificate(t, out, "client.pem")
+	if !ca.IsCA || !ca.BasicConstraintsValid || ca.MaxPathLenZero || ca.MaxPathLen != 1 ||
 		ca.KeyUsage != x509.KeyUsageCertSign|x509.KeyUsageCRLSign || len(ca.ExtKeyUsage) != 0 {
 		t.Fatal("unexpected root CA constraints")
 	}
 	if err := ca.CheckSignatureFrom(ca); err != nil {
 		t.Fatalf("CA is not self-signed: %v", err)
 	}
+	if !intermediate.IsCA || !intermediate.MaxPathLenZero || intermediate.MaxPathLen != 0 ||
+		intermediate.KeyUsage != x509.KeyUsageCertSign|x509.KeyUsageCRLSign {
+		t.Fatal("unexpected intermediate CA constraints")
+	}
+	if err := intermediate.CheckSignatureFrom(ca); err != nil ||
+		!bytes.Equal(intermediate.AuthorityKeyId, ca.SubjectKeyId) {
+		t.Fatalf("intermediate is not issued by the root: %v", err)
+	}
+	for _, leaf := range []*x509.Certificate{server, client} {
+		if err := leaf.CheckSignatureFrom(intermediate); err != nil ||
+			!bytes.Equal(leaf.AuthorityKeyId, intermediate.SubjectKeyId) {
+			t.Fatalf("%s is not issued by the intermediate: %v", leaf.Subject, err)
+		}
+	}
 	if server.IsCA || !server.BasicConstraintsValid || server.KeyUsage != x509.KeyUsageDigitalSignature ||
 		len(server.ExtKeyUsage) != 1 || server.ExtKeyUsage[0] != x509.ExtKeyUsageServerAuth {
 		t.Fatal("unexpected server usages or constraints")
+	}
+	if client.IsCA || !client.BasicConstraintsValid || client.KeyUsage != x509.KeyUsageDigitalSignature ||
+		len(client.ExtKeyUsage) != 1 || client.ExtKeyUsage[0] != x509.ExtKeyUsageClientAuth {
+		t.Fatal("unexpected client usages or constraints")
 	}
 	if len(server.DNSNames) != 1 || server.DNSNames[0] != "localhost" || len(server.IPAddresses) != 2 ||
 		server.IPAddresses[0].String() != "127.0.0.1" || server.IPAddresses[1].String() != "::1" {
 		t.Fatal("unexpected SANs")
 	}
 	if !ca.NotBefore.Equal(now.Add(-5*time.Minute)) || !server.NotBefore.Equal(ca.NotBefore) ||
-		!ca.NotAfter.Equal(now.Add(24*time.Hour)) || !server.NotAfter.Equal(now.Add(12*time.Hour)) {
+		!client.NotBefore.Equal(ca.NotBefore) || !intermediate.NotBefore.Equal(ca.NotBefore) ||
+		!ca.NotAfter.Equal(now.Add(24*time.Hour)) || !intermediate.NotAfter.Equal(ca.NotAfter) ||
+		!server.NotAfter.Equal(now.Add(12*time.Hour)) || !client.NotAfter.Equal(now.Add(12*time.Hour)) {
 		t.Fatal("unexpected disposable certificate validity")
 	}
-	roots := x509.NewCertPool()
-	roots.AddCert(ca)
+	for name, leaf := range map[string]*x509.Certificate{"server-chain.pem": server, "client-chain.pem": client} {
+		chain := readChain(t, out, name)
+		if len(chain) != 2 || !chain[0].Equal(leaf) || !chain[1].Equal(intermediate) {
+			t.Fatalf("%s is not leaf followed by intermediate", name)
+		}
+	}
+
+	roots, intermediates := pools(ca, intermediate)
 	for _, host := range []string{"localhost", "127.0.0.1", "::1"} {
-		chains, err := server.Verify(x509.VerifyOptions{Roots: roots, DNSName: host, CurrentTime: now})
-		if err != nil || len(chains) != 1 || len(chains[0]) != 2 {
+		chains, err := server.Verify(x509.VerifyOptions{
+			Roots: roots, Intermediates: intermediates, DNSName: host, CurrentTime: now,
+		})
+		if err != nil || len(chains) != 1 || len(chains[0]) != 3 {
 			t.Fatalf("verify %s: chains=%d, err=%v", host, len(chains), err)
 		}
 	}
+	var authorityErr x509.UnknownAuthorityError
+	if _, err := server.Verify(x509.VerifyOptions{Roots: roots, DNSName: "localhost", CurrentTime: now}); !errors.As(err, &authorityErr) {
+		t.Fatalf("server without its intermediate: expected unknown authority, got %v", err)
+	}
+	clientChains, err := client.Verify(x509.VerifyOptions{
+		Roots: roots, Intermediates: intermediates, CurrentTime: now,
+		KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	})
+	if err != nil || len(clientChains) != 1 || len(clientChains[0]) != 3 {
+		t.Fatalf("verify client certificate: chains=%d, err=%v", len(clientChains), err)
+	}
+	if _, err := client.Verify(x509.VerifyOptions{
+		Roots: roots, Intermediates: intermediates, CurrentTime: now,
+		KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}); err == nil {
+		t.Fatal("client certificate unexpectedly verifies for server authentication")
+	}
+
+	for _, fixture := range []struct {
+		chain, key string
+		reason     x509.InvalidReason
+	}{
+		{"pathlen-chain.pem", "pathlen-key.pem", x509.TooManyIntermediates},
+		{"name-constrained-chain.pem", "name-constrained-key.pem", x509.CANotAuthorizedForThisName},
+	} {
+		chain := readChain(t, filepath.Join(out, "fixtures"), fixture.chain)
+		pool := x509.NewCertPool()
+		for _, c := range chain[1:] {
+			pool.AddCert(c)
+		}
+		_, err := chain[0].Verify(x509.VerifyOptions{
+			Roots: roots, Intermediates: pool, DNSName: "localhost", CurrentTime: now,
+		})
+		var invalid x509.CertificateInvalidError
+		if !errors.As(err, &invalid) || invalid.Reason != fixture.reason {
+			t.Fatalf("%s: expected invalid reason %d, got %v", fixture.chain, fixture.reason, err)
+		}
+		if _, err := tls.LoadX509KeyPair(
+			filepath.Join(out, "fixtures", fixture.chain), filepath.Join(out, "fixtures", fixture.key),
+		); err != nil {
+			t.Fatalf("%s does not match %s: %v", fixture.chain, fixture.key, err)
+		}
+	}
+
 	for _, item := range []struct {
 		cert *x509.Certificate
 		key  string
 	}{
 		{ca, "ca-key.pem"},
+		{intermediate, "intermediate-key.pem"},
 		{server, "server-key.pem"},
+		{client, "client-key.pem"},
 	} {
 		if item.cert.SerialNumber.Sign() <= 0 || item.cert.SerialNumber.BitLen() > 128 {
 			t.Fatal("serial is not a positive 128-bit-or-smaller number")
@@ -98,17 +208,22 @@ func TestGenerateCertificates(t *testing.T) {
 		if !ok || key.Curve != elliptic.P256() || !key.PublicKey.Equal(item.cert.PublicKey) {
 			t.Fatal("key is not matching ECDSA P-256")
 		}
-		if runtime.GOOS != "windows" {
-			info, err := os.Stat(filepath.Join(out, item.key))
-			if err != nil || info.Mode().Perm()&0077 != 0 {
-				t.Fatalf("private key is accessible to group/others: %v", err)
-			}
-		}
 	}
 	if runtime.GOOS != "windows" {
-		info, err := os.Stat(out)
-		if err != nil || info.Mode().Perm()&0077 != 0 {
-			t.Fatalf("output directory is accessible to group/others: %v", err)
+		for _, dir := range []string{out, filepath.Join(out, "fixtures")} {
+			info, err := os.Stat(dir)
+			if err != nil || info.Mode().Perm()&0077 != 0 {
+				t.Fatalf("%s is accessible to group/others: %v", dir, err)
+			}
+		}
+		for _, key := range []string{
+			"ca-key.pem", "intermediate-key.pem", "server-key.pem", "client-key.pem",
+			filepath.Join("fixtures", "pathlen-key.pem"), filepath.Join("fixtures", "name-constrained-key.pem"),
+		} {
+			info, err := os.Stat(filepath.Join(out, key))
+			if err != nil || info.Mode().Perm()&0077 != 0 {
+				t.Fatalf("%s is accessible to group/others: %v", key, err)
+			}
 		}
 	}
 }
@@ -123,11 +238,15 @@ func TestVerificationFailuresAndFreshMaterial(t *testing.T) {
 		}
 	}
 	ca := readCertificate(t, first, "ca.pem")
+	intermediate := readCertificate(t, first, "intermediate.pem")
 	server := readCertificate(t, first, "server.pem")
+	client := readCertificate(t, first, "client.pem")
 	otherCA := readCertificate(t, second, "ca.pem")
+	otherIntermediate := readCertificate(t, second, "intermediate.pem")
 	otherServer := readCertificate(t, second, "server.pem")
+	otherClient := readCertificate(t, second, "client.pem")
 	seen := make(map[string]bool)
-	for _, cert := range []*x509.Certificate{ca, server, otherCA, otherServer} {
+	for _, cert := range []*x509.Certificate{ca, intermediate, server, client, otherCA, otherIntermediate, otherServer, otherClient} {
 		serial := cert.SerialNumber.String()
 		if seen[serial] {
 			t.Fatal("serial repeated")
@@ -135,27 +254,28 @@ func TestVerificationFailuresAndFreshMaterial(t *testing.T) {
 		seen[serial] = true
 	}
 	if bytes.Equal(ca.RawSubjectPublicKeyInfo, otherCA.RawSubjectPublicKeyInfo) ||
-		bytes.Equal(server.RawSubjectPublicKeyInfo, otherServer.RawSubjectPublicKeyInfo) {
+		bytes.Equal(intermediate.RawSubjectPublicKeyInfo, otherIntermediate.RawSubjectPublicKeyInfo) ||
+		bytes.Equal(server.RawSubjectPublicKeyInfo, otherServer.RawSubjectPublicKeyInfo) ||
+		bytes.Equal(client.RawSubjectPublicKeyInfo, otherClient.RawSubjectPublicKeyInfo) {
 		t.Fatal("generated keys repeated")
 	}
-	roots := x509.NewCertPool()
-	roots.AddCert(ca)
+	roots, intermediates := pools(ca, intermediate)
 	wrongRoots := x509.NewCertPool()
 	wrongRoots.AddCert(otherCA)
-	_, err := server.Verify(x509.VerifyOptions{Roots: wrongRoots, DNSName: "localhost", CurrentTime: now})
+	_, err := server.Verify(x509.VerifyOptions{Roots: wrongRoots, Intermediates: intermediates, DNSName: "localhost", CurrentTime: now})
 	var authorityErr x509.UnknownAuthorityError
 	if !errors.As(err, &authorityErr) {
 		t.Fatalf("expected wrong-root rejection, got %v", err)
 	}
-	_, err = server.Verify(x509.VerifyOptions{Roots: roots, DNSName: "wrong.example", CurrentTime: now})
+	_, err = server.Verify(x509.VerifyOptions{Roots: roots, Intermediates: intermediates, DNSName: "wrong.example", CurrentTime: now})
 	var hostnameErr x509.HostnameError
 	if !errors.As(err, &hostnameErr) {
 		t.Fatalf("expected hostname rejection, got %v", err)
 	}
 	for name, opts := range map[string]x509.VerifyOptions{
-		"client EKU": {Roots: roots, CurrentTime: now, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}},
-		"expired":    {Roots: roots, CurrentTime: now.Add(13 * time.Hour)},
-		"not valid":  {Roots: roots, CurrentTime: now.Add(-6 * time.Minute)},
+		"client EKU": {Roots: roots, Intermediates: intermediates, CurrentTime: now, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}},
+		"expired":    {Roots: roots, Intermediates: intermediates, CurrentTime: now.Add(13 * time.Hour)},
+		"not valid":  {Roots: roots, Intermediates: intermediates, CurrentTime: now.Add(-6 * time.Minute)},
 	} {
 		t.Run(name, func(t *testing.T) {
 			if _, err := server.Verify(opts); err == nil {
@@ -172,7 +292,11 @@ func TestOverwriteAndErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 	original := make(map[string][]byte)
-	for _, name := range []string{"ca.pem", "server.pem", "ca-key.pem", "server-key.pem"} {
+	for _, name := range []string{
+		"ca.pem", "ca-key.pem", "intermediate.pem", "intermediate-key.pem", "server.pem", "server-chain.pem",
+		"server-key.pem", "client.pem", "client-chain.pem", "client-key.pem",
+		filepath.Join("fixtures", "pathlen-chain.pem"), filepath.Join("fixtures", "name-constrained-key.pem"),
+	} {
 		data, err := os.ReadFile(filepath.Join(out, name))
 		if err != nil {
 			t.Fatal(err)
@@ -205,10 +329,10 @@ func TestOverwriteAndErrors(t *testing.T) {
 	if err := generate(filepath.Join(blocker, "child", "generated"), time.Now()); err == nil {
 		t.Fatal("accepted a file as parent")
 	}
-	if err := writePEM(blocker, "CERTIFICATE", []byte("replace"), 0644); !errors.Is(err, os.ErrExist) {
+	if err := writePEM(blocker, "CERTIFICATE", 0644, []byte("replace")); !errors.Is(err, os.ErrExist) {
 		t.Fatalf("expected exclusive-file refusal: %v", err)
 	}
-	if err := writePEM(filepath.Join(parent, "missing", "cert.pem"), "CERTIFICATE", []byte("data"), 0644); !errors.Is(err, os.ErrNotExist) {
+	if err := writePEM(filepath.Join(parent, "missing", "cert.pem"), "CERTIFICATE", 0644, []byte("data")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected missing-parent write error: %v", err)
 	}
 	if data, err := os.ReadFile(blocker); err != nil || string(data) != "keep" {
@@ -265,16 +389,20 @@ func TestCLI(t *testing.T) {
 	cmd := exec.Command(binary)
 	cmd.Dir = parent
 	output, err := cmd.CombinedOutput()
-	if err != nil || !strings.Contains(string(output), "Created disposable CA") {
+	if err != nil || !strings.Contains(string(output), "Created disposable root CA, intermediate CA, localhost server, client") {
 		t.Fatalf("default CLI generation: %v\n%s", err, output)
 	}
 	out := filepath.Join(parent, "lab", "generated")
-	ca := readCertificate(t, out, "ca.pem")
-	server := readCertificate(t, out, "server.pem")
-	roots := x509.NewCertPool()
-	roots.AddCert(ca)
-	if _, err := server.Verify(x509.VerifyOptions{Roots: roots, DNSName: "localhost"}); err != nil {
+	roots, intermediates := pools(readCertificate(t, out, "ca.pem"), readCertificate(t, out, "intermediate.pem"))
+	server := readChain(t, out, "server-chain.pem")[0]
+	if _, err := server.Verify(x509.VerifyOptions{Roots: roots, Intermediates: intermediates, DNSName: "localhost"}); err != nil {
 		t.Fatalf("verify CLI output: %v", err)
+	}
+	client := readCertificate(t, out, "client.pem")
+	if _, err := client.Verify(x509.VerifyOptions{
+		Roots: roots, Intermediates: intermediates, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}); err != nil {
+		t.Fatalf("verify CLI client output: %v", err)
 	}
 	cmd = exec.Command(binary)
 	cmd.Dir = parent
@@ -289,6 +417,7 @@ func TestCLI(t *testing.T) {
 		t.Fatalf("custom CLI output: %v\n%s", err, output)
 	}
 	readCertificate(t, custom, "server.pem")
+	readCertificate(t, custom, "client.pem")
 	for _, args := range [][]string{{"-out", ""}, {"-unknown"}, {"unexpected"}} {
 		output, err := exec.Command(binary, args...).CombinedOutput()
 		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 ||

@@ -1,9 +1,18 @@
-# Disposable certificate lab (M1)
+# Disposable certificate lab (M1 through M12)
 
 M1 implements **certificate generation only**, using Go's standard library.
-There is no HTTPS server, probe, TLS protocol scenario, client certificate,
-intermediate CA, or mTLS behavior yet. Tests verify the generated certificate
-chain in memory; they do not make a network request.
+M2a adds a test-only HTTPS server and verified request using the generated
+certificates. M2b tests verification failures, peer-certificate diagnostics,
+deadlines, and cancellation. M3a adds a disposable client-auth certificate and
+test-only mTLS. M3b tests invalid client credentials and separates TLS
+authentication from application authorization. M4 and M5 add the `tlswatch`
+CLI. M10 adds an intermediate CA (a three-tier root → intermediate → leaf
+hierarchy), invalid-chain fixtures, and the runnable `labserver` command.
+M11 adds handshake negotiation and timing evidence, policy, and history drift;
+M12 adds a bounded active audit restricted to a literal loopback IP;
+the lab's `ca.pem`, `client-chain.pem`, and `client-key.pem` are referenced by
+[`examples/lab.yaml`](../examples/lab.yaml). See the M2a through M12 sections
+below.
 
 ## Generate
 
@@ -18,16 +27,24 @@ creates a **new** `lab/generated/` directory containing:
 
 | File | Purpose |
 | --- | --- |
-| `ca.pem` | Self-signed disposable root CA certificate; explicit test trust anchor. |
-| `ca-key.pem` | Root CA private key; can sign lab certificates, so keep private. |
-| `server.pem` | Certificate signed by the root for localhost server authentication. |
+| `ca.pem` | Self-signed disposable root CA certificate; the only explicit trust anchor. |
+| `ca-key.pem` | Root CA private key; can sign intermediates, so keep private. |
+| `intermediate.pem` | Intermediate CA signed by the root; signs the server and client. |
+| `intermediate-key.pem` | Intermediate CA private key; keep private. |
+| `server.pem` | Server leaf only, for localhost server authentication. Serving it alone is the classic "missing intermediate" mistake. |
+| `server-chain.pem` | Server leaf followed by the intermediate; what a server should send. |
 | `server-key.pem` | Matching server private key; keep private. |
+| `client.pem` | Client leaf only, for client authentication. |
+| `client-chain.pem` | Client leaf followed by the intermediate; what an mTLS client should send. |
+| `client-key.pem` | Matching client private key; keep private. |
+| `fixtures/` | Deliberately invalid chains that verifiers must reject (see M10). |
 
-Expected success output begins with `Created disposable CA and localhost server
-certificate in` and includes a reminder not to install the CA into OS trust or
-commit keys. A repeat invocation fails with `existing paths are refused`, exits
-nonzero, and leaves existing files unchanged. Even an empty output directory is
-refused; do not create it in advance.
+Expected success output begins with `Created disposable root CA, intermediate
+CA, localhost server, client, and invalid-chain fixture certificates in` and
+includes a reminder not to install the CA into
+OS trust or commit keys. A repeat invocation fails with `existing paths are
+refused`, exits nonzero, and leaves existing files unchanged. Even an empty
+output directory is refused; do not create it in advance.
 
 To choose a different **new** directory, use `-out`, for example:
 
@@ -45,24 +62,29 @@ and remove that exact disposable output before retrying.
 
 ## What the certificates establish
 
-Both keys are independently generated ECDSA P-256 keys using `crypto/rand`.
-Serials are random, positive, and at most 128 bits. The root is valid for 24
-hours and the server for 12 hours; both start five minutes before generation to
-allow small clock differences. They are deliberately disposable, not
-production credentials.
+All key pairs are independently generated ECDSA P-256 keys using
+`crypto/rand`. Serials are random, positive, and at most 128 bits. The root and
+intermediate are valid for 24 hours; the leaves are valid for 12 hours. All
+certificates start five minutes before generation to allow small clock
+differences. They are deliberately disposable, not production credentials.
 
-The root is marked as a CA with certificate-signing usage and a zero
-intermediate path-length constraint. The server is not a CA, has digital
+The root is a CA with certificate-signing usage and `pathLen 1`: it may sign
+one level of intermediate CA. The intermediate is a CA with `pathLen 0`: it may
+sign leaves but no further CAs. Each CA has a Subject Key Identifier, and each
+child carries the matching Authority Key Identifier, which is how verifiers
+link a certificate to its issuer's key. The server is not a CA, has digital
 signature usage, and has only **serverAuth EKU**. Its **SANs** are the DNS name
-`localhost` and IP addresses `127.0.0.1` and `::1`. A Common Name is merely a
-label here, not the hostname verification mechanism.
+`localhost` and IP addresses `127.0.0.1` and `::1`. The client is not a CA and
+has only **clientAuth EKU**. A Common Name is merely a label here, not the
+hostname verification mechanism or an authorization policy.
 
 A caller must trust this root explicitly, then verify the requested hostname
-and server usage. The tests construct an `x509.CertPool`, add `ca.pem`, and use
-`x509.Certificate.Verify`. They also prove that the same server is rejected
-with a different root or hostname, for client authentication, or outside its
-validity period. These results demonstrate certificate properties, not an HTTPS
-handshake, negotiated TLS version, or application authorization.
+and certificate usage. The intermediate is **not** a trust anchor: the peer
+must send it. The tests construct an `x509.CertPool`, add `ca.pem`, pass the
+intermediate as an untrusted intermediate, and use `x509.Certificate.Verify`; network tests also verify HTTPS and mTLS
+handshakes. They prove rejection for a different root or hostname, wrong
+certificate usage, missing client certificate, or invalid time. These tests do
+not implement application authorization.
 
 ## Evidence and CI
 
@@ -75,11 +97,13 @@ go build ./...
 go vet ./...
 ```
 
-Expected evidence: passing tests for CA/server properties and matching keys,
-localhost/loopback verification, negative verification cases, fresh random
-material, output errors, unchanged files after overwrite refusal, and the
-compiled CLI's default/custom output and exit behavior. Tests use disposable
-temporary directories and do not install trust or print private keys.
+Expected evidence: passing tests for CA/server/client properties and matching
+keys, localhost/loopback verification, negative verification cases, fresh
+random material, verified mTLS and missing-client rejection, request deadlines
+and cancellation, output errors, unchanged files after overwrite refusal, and
+the compiled CLI's default/custom output and exit behavior. Tests use
+disposable temporary directories and do not install trust or print private
+keys.
 
 [GitHub Actions](../.github/workflows/ci.yml) checks formatting, build, vet, and
 tests on Windows, Linux, and macOS with the latest Go 1.27 patch. Actions are
@@ -124,4 +148,240 @@ old server certificates will not be trusted by the new root.
 Explain why a CA signature alone does not establish hostname validity, why SAN
 and serverAuth EKU matter, and why explicit lab trust must not become global
 trust. See [learning notes](../docs/learning-notes.md). Pause at M1; the next
-approved exercise would be one verified HTTPS request, not mTLS yet.
+approved exercise was one verified HTTPS request, not mTLS.
+
+## M2a: verified HTTPS request
+
+Run the integration test from the repository root:
+
+```text
+go test -count=1 -v ./cmd/labcerts -run '^TestVerifiedHTTPSRequest$'
+```
+
+The test generates keys and certificates inside a temporary directory, starts
+a local HTTPS server with the generated server certificate, then requests
+`https://localhost` using a client whose root pool contains only the generated
+CA. It verifies the HTTP response, negotiated TLS 1.3, and the server-to-root
+verified chain. The test dials the in-process listener directly while retaining
+`localhost` as the request hostname, so the certificate's DNS SAN is verified
+without relying on machine DNS or proxies. Temporary files are cleaned up by
+the test; no files are written to `lab/generated/`.
+
+This proves one verified local HTTPS exchange. It does not provide a reusable
+endpoint checker.
+
+## M2b: verification failures and request control
+
+Run the failure and request-control tests from the repository root:
+
+```text
+go test -count=1 -v ./cmd/labcerts -run '^(TestHTTPSVerificationFailures|TestHTTPSRequestDeadline|TestHTTPSRequestCancellation)$'
+```
+
+The verification tests make requests with an unrelated root and an incorrect
+hostname. Each request must fail, and the tests check the specific error type
+plus the server certificate reported in
+`tls.CertificateVerificationError.UnverifiedCertificates`. This field
+contains peer-provided certificates that did not verify; it is diagnostic
+evidence, not a trusted chain.
+
+The deadline and cancellation tests use a handler that waits for the request
+context to end. A timed-out context returns `context.DeadlineExceeded`; an
+explicitly canceled context returns `context.Canceled`. All certificates and
+network listeners are temporary test resources. This milestone still does not
+provide a reusable endpoint checker.
+
+## M3a: mutual TLS
+
+Run the mTLS tests from the repository root:
+
+```text
+go test -count=1 -v ./cmd/labcerts -run '^TestMTLS'
+```
+
+The lab generator creates a client certificate with `clientAuth` EKU and its
+matching private key. The server trusts the lab CA and requires a verified
+client certificate. The successful test checks the server-observed client
+identity and verified HTTPS response. The missing-client test expects a TLS
+certificate-required rejection and confirms the HTTP handler is not reached.
+This proves client authentication only; authorization and invalid-client
+scenarios are covered by M3b.
+
+## M3b: invalid clients and authorization enforcement
+
+Run the M3b tests from the repository root:
+
+```text
+go test -count=1 -v ./cmd/labcerts -run '^(TestMTLSRejectsInvalidClientCertificates|TestMTLSAuthorizationEnforcement)$'
+```
+
+The invalid-client test presents certificates that are untrusted, have only
+`serverAuth` EKU, or are expired. Each fails before the HTTP handler runs. The
+authorization test then uses valid mTLS for both identities: the allowed
+client gets the protected response, while a different trusted client gets
+HTTP `403` on repeated requests without receiving the protected body. The
+fixture's Common Name allowlist is intentionally simple and must not be copied
+as a production authorization policy.
+
+## M4/M5: profiles against lab material
+
+After generating fresh output, validate the example lab profile offline:
+
+```text
+go run ./cmd/tlswatch validate -profiles examples/lab.yaml
+```
+
+A `lab/generated/` directory created before M3a has no client certificate, so
+validation reports a missing `client.pem` with exit code `2`; output created
+before M10 has no `client-chain.pem`. Delete and regenerate it using the
+[cleanup steps](#private-keys-and-cleanup). The end-to-end lab checks also run
+as tests:
+
+```text
+go test -count=1 -v ./cmd/tlswatch ./internal/...
+```
+
+To run `check` against a live server, use `labserver` as described in M10.
+
+## M10: multi-tier chains, key anatomy, and `labserver`
+
+### Invalid-chain fixtures
+
+`labcerts` writes two deliberately broken chains into `fixtures/`. Both chain
+up to the real lab root, so the root is not the problem; the constraints are.
+
+| File | What is wrong | Go verifier reason / TLS Watch kind |
+| --- | --- | --- |
+| `pathlen-chain.pem` + `pathlen-key.pem` | A sub-CA was signed by the `pathLen 0` intermediate, then signed the leaf. | `x509.TooManyIntermediates` / `path_length_exceeded` |
+| `name-constrained-chain.pem` + `name-constrained-key.pem` | The issuing intermediate's critical name constraint permits only `lab.test`, but the leaf is for `localhost`. | `x509.CANotAuthorizedForThisName` / `name_constraint_violation` |
+
+### Run the lab server
+
+`labserver` serves a chain file over HTTPS on a **literal loopback IP only**
+(the default is `127.0.0.1:8443`; `localhost` and `0.0.0.0` are refused). It
+answers `GET /healthz` with `200 ok`. Press Ctrl+C to shut it down gracefully.
+
+```text
+go run ./cmd/labserver -h
+go run ./cmd/labserver                                     # serves server-chain.pem
+go run ./cmd/labserver -client-ca lab/generated/ca.pem     # also requires mTLS
+go run ./cmd/labserver -min-tls 1.2 -max-tls 1.2           # TLS 1.2 only
+```
+
+In a second terminal, check it with the example profile (which expects mTLS):
+
+```text
+go run ./cmd/tlswatch check -profiles examples/lab.yaml -report lab/generated/report.json
+```
+
+The startup line reports how many certificates it is serving, for example
+`"CN=TLS Watch localhost lab server" with 2 certificate(s)`.
+
+### Scenario: the missing intermediate
+
+Restart the server with the leaf only:
+
+```text
+go run ./cmd/labserver -cert lab/generated/server.pem -client-ca lab/generated/ca.pem
+```
+
+`tlswatch check` now fails at the handshake with `unknown_authority`: Go's
+client trusts only `ca.pem` and does not fetch missing intermediates, so it
+cannot build a path from the leaf to the root. Browsers sometimes hide this
+mistake by caching intermediates or following AIA URLs, which is why it often
+reaches production.
+
+If you "fix" it on the client by adding `intermediate.pem` to the `ca_file`,
+verification succeeds but the intermediate becomes a local trust anchor. The
+report shows `peer_certificates_count: 1` and `sent_by_peer: false` on the
+intermediate, and `require_sent_intermediates: true` (set in the example
+profile) fails the `sent_intermediates` rule so the server misconfiguration
+remains visible.
+
+### Scenario: live rotation
+
+`labserver` re-reads the certificate and key when either file's modification
+time or size changes, checked on each new handshake. Generate a second lab
+into a new directory and copy its server chain and key over the served files
+(also copy that lab's `ca.pem`, or the client will reject the new chain). The
+next check reports drift: `leaf_certificate_sha256` and `leaf_spki_sha256`
+both change for a new key; a renewal that reused the key would change only the
+first. If a reload fails—for example, the key no longer matches the
+certificate mid-copy—the server logs `keeping current certificate` and keeps
+serving the last good pair.
+
+### Key anatomy in reports
+
+Every certificate summary now includes `spki_sha256`, `public_key_algorithm`,
+`public_key_size`, `public_key_curve` (ECDSA), `signature_algorithm`, `is_ca`,
+`max_path_len`, `key_usage`, `ext_key_usage`, `subject_key_id`, and
+`authority_key_id`. Verified-chain entries also record `sent_by_peer`. The
+tests that prove this run with:
+
+```text
+go test -count=1 -v ./internal/probe -run "Chain|KeyAlgorithms|MissingIntermediate"
+go test -count=1 -v ./cmd/labserver ./cmd/labcerts
+```
+
+## M11: negotiated handshake posture and timings
+
+The lab server advertises `http/1.1`, which the example profile offers and
+requires. A `check` report records the selected ALPN, named key-exchange group,
+session-resumption status, and separate DNS, connect, handshake, and HTTP
+first-response-byte timings. The policy also restricts cipher suites, requires
+forward secrecy, and sets a handshake-time ceiling. The lab tests use an
+in-process TLS server that negotiates `h2` to prove ALPN observation and that
+the probe does not send its HTTP/1.1 request after selecting another protocol.
+
+The example defaults to fresh handshakes to detect certificate rotation and
+enforce sent intermediates. To observe resumption, create a copy of the
+profile in the `examples` directory, set `resume_sessions: true` on the
+endpoint, and remove `require_sent_intermediates` from its policy. Then run:
+
+```text
+go run ./cmd/tlswatch watch -profiles examples/lab-resume.yaml -runs 3 -interval 1s -db tlswatch.db
+go run ./cmd/tlswatch serve-history -db tlswatch.db
+```
+
+With the history API running, open
+`http://127.0.0.1:8080/api/v1/history?endpoint=lab-mtls&limit=3` and inspect
+`items[].observation.tls.did_resume` (newest first). The `history` command
+shows a summary and drift, not this raw field. Later checks may resume a
+session and report a cached chain rather than the server's current certificate;
+resumption depends on the server issuing and accepting tickets. The
+sent-intermediates rule fails for resumed sessions because the current
+handshake cannot establish that evidence.
+
+History schema 3 reports drift in cipher suite, ALPN, and key-exchange group
+alongside certificate and TLS-version changes. `http_ms` stops at the first
+response byte; it does not include reading the remaining headers or body. The
+probe does not implement HTTP/2 or gRPC request framing.
+
+## M12: bounded local TLS posture audit
+
+With the M10 lab server running, use the example profile:
+
+```text
+go run ./cmd/tlswatch audit -profiles examples/lab.yaml -report audit.json
+```
+
+`audit` accepts exactly one endpoint and refuses hostnames or non-loopback
+addresses before connecting. Its fixed probe sequence shares the endpoint's
+profile timeout and stops when the normal verified baseline fails. The audit
+does not enumerate remote hosts or arbitrary cipher suites.
+
+The default `labserver` intentionally allows TLS 1.2, while the example
+profile requires TLS 1.3, so the protocol-floor finding should report that
+TLS 1.2 is accepted below policy. The missing/unmatched SNI checks should
+capture the lab's default certificate rather than mistake certificate
+verification errors for a server rejection. The weak-cipher check offers only
+two TLS 1.2 CBC suites; whether either can be negotiated is reported as
+evidence. The resumption observation uses the profile's client certificate
+and HTTP request to receive TLS 1.3 tickets and check a second handshake.
+If the profile does not offer HTTP/1.1, the audit skips its HTTP-based
+resumption check rather than sending an incompatible request.
+
+Audit report `schema_version: 1` is separate from the check-report and history
+schemas. Each posture rule reports `pass`, `fail`, or `inconclusive`; an
+inconclusive network or verification error is not treated as rejection. Session
+resumption is reported as observed evidence, not a policy requirement.
