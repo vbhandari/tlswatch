@@ -36,6 +36,7 @@ type handler struct {
 	reader   history.Reader
 	bindHost string
 	port     string
+	local    bool
 }
 
 // NewHandler creates an HTTP handler for requests addressed to listenerAddr.
@@ -52,7 +53,20 @@ func NewHandler(reader history.Reader, listenerAddr net.Addr) (http.Handler, err
 		reader:   reader,
 		bindHost: tcpAddr.IP.String(),
 		port:     strconv.Itoa(tcpAddr.Port),
+		local:    true,
 	}, nil
+}
+
+// NewRemoteHandler binds Host validation to the configured public hostname.
+func NewRemoteHandler(reader history.Reader, listenerAddr net.Addr, host string) (http.Handler, error) {
+	if reader == nil {
+		return nil, errors.New("history reader is required")
+	}
+	tcpAddr, ok := listenerAddr.(*net.TCPAddr)
+	if !ok || tcpAddr == nil || host == "" || strings.ContainsAny(host, "/\\:@[] \t\r\n") && net.ParseIP(host) == nil {
+		return nil, errors.New("remote history API requires a TCP listener and a single hostname or IP")
+	}
+	return &handler{reader: reader, bindHost: host, port: strconv.Itoa(tcpAddr.Port)}, nil
 }
 
 type endpoint struct {
@@ -97,10 +111,16 @@ type problem struct {
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !h.allowedHost(r.Host) {
-		writeProblem(w, http.StatusMisdirectedRequest, "Misdirected Request", "request host does not match the loopback listener")
+		writeProblem(w, http.StatusMisdirectedRequest, "Misdirected Request", "request host does not match the configured listener")
 		return
 	}
 	switch r.URL.Path {
+	case "/explorer", "/explorer.js", "/explorer.css":
+		if r.Method != http.MethodGet {
+			methodNotAllowed(w)
+			return
+		}
+		serveExplorer(w, r)
 	case pathHealth:
 		if r.Method != http.MethodGet {
 			methodNotAllowed(w)
@@ -120,10 +140,15 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (h *handler) allowedHost(value string) bool {
 	host, port, err := net.SplitHostPort(value)
-	if err != nil || port != h.port {
+	if err != nil && !h.local && h.port == "443" {
+		host, port = strings.Trim(value, "[]"), "443"
+	} else if err != nil {
 		return false
 	}
-	return strings.EqualFold(host, h.bindHost) || strings.EqualFold(host, "localhost")
+	if port != h.port {
+		return false
+	}
+	return strings.EqualFold(host, h.bindHost) || (h.local && strings.EqualFold(host, "localhost"))
 }
 
 func (h *handler) getHistory(w http.ResponseWriter, r *http.Request) {

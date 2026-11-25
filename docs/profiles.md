@@ -281,9 +281,9 @@ can appear as a `network` reset instead. The observation's
 explain either outcome. Without an `http` check, the rejection may not be
 observed at all.
 
-The JSON report has `schema_version: 7`; version 5 added lifecycle evidence,
+The JSON report has `schema_version: 8`; version 5 added lifecycle evidence,
 version 6 per-IP replica evidence, and version 7 URI SAN and SPIFFE identity
-evidence.
+evidence. Version 8 adds PQ classification and handshake and chain sizes.
 A compatibility-visible shape or meaning change increments it. Version 3 split name-constraint and
 path-length failures out of `certificate_invalid` and added certificate
 anatomy. Top-level fields: `tool`,
@@ -291,6 +291,33 @@ anatomy. Top-level fields: `tool`,
 and `results`. Each result has `endpoint`, `decision`, `findings`, and
 `observation`. With history enabled, a result can also contain `drift`.
 Report files are written to a temporary file, then renamed.
+
+## Post-quantum readiness (M17)
+
+Set `key_exchange: pq_preferred` to offer `X25519MLKEM768`, `X25519`, and
+classical NIST curves, or `key_exchange: classical` to exclude hybrid groups.
+Omitting the setting preserves the Go runtime's default preferences. Compare
+separate checks with each mode to diagnose handshake intolerance; the setting
+does not disable TLS certificate verification.
+
+Set `policy.require_pq_key_exchange: true` to require a recognized hybrid
+negotiated group. An unavailable or unrecognized group fails this requirement;
+a failed handshake skips it while failing server verification. Set
+`policy.max_chain_bytes` to a positive maximum number of DER certificate bytes
+in the verified chain, including the locally trusted root. Classical mode and
+the PQ requirement cannot be combined. Both policies apply to each replica.
+
+`tls.key_exchange_class` is `post_quantum_hybrid` or `classical` for recognized
+groups, and omitted for unknown groups. The recognized hybrid groups include
+`X25519MLKEM768`, `SecP256r1MLKEM768`, and `SecP384r1MLKEM1024`.
+`tls.verified_chain_bytes` sums the
+DER lengths in the first verified chain; `tls.peer_chain_bytes` sums the DER
+lengths actually presented on a full handshake and is omitted on resumption.
+These are certificate payload sizes, not TLS Certificate-message wire sizes.
+`timings.handshake_rx_bytes` and `handshake_tx_bytes` count socket bytes during
+the TLS handshake, including framing and any buffered records but excluding
+TCP/IP overhead and plaintext STARTTLS negotiation. They remain available on
+handshake failure and are per replica for `resolve: all`.
 
 ## Bounded concurrency and CI reports (M18)
 

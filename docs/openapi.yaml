@@ -2,10 +2,15 @@ openapi: 3.1.0
 info:
   title: TLS Watch History API
   version: 1.0.0
-  description: Read-only API for local TLS Watch check history.
+  description: Read-only API for local or mutually authenticated remote TLS Watch check history.
 servers:
   - url: http://127.0.0.1:8080
-    description: Default loopback listener; the server rejects non-loopback binds.
+    description: Default unauthenticated loopback listener.
+  - url: https://history.example.org:8443
+    description: Separately configured remote listener requiring TLS 1.3 and a trusted client certificate.
+security:
+  - {}
+  - clientCertificate: []
 paths:
   /api/v1/healthz:
     get:
@@ -30,7 +35,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/Problem"
         "421":
-          description: The Host header does not match the loopback listener.
+          description: The Host header does not match the configured listener.
           content:
             application/problem+json:
               schema:
@@ -98,7 +103,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/Problem"
         "421":
-          description: The Host header does not match the loopback listener.
+          description: The Host header does not match the configured listener.
           content:
             application/problem+json:
               schema:
@@ -110,6 +115,10 @@ paths:
               schema:
                 $ref: "#/components/schemas/Problem"
 components:
+  securitySchemes:
+    clientCertificate:
+      type: mutualTLS
+      description: Required by serve-remote; serve-history is loopback-only and unauthenticated.
   schemas:
     Health:
       type: object
@@ -278,6 +287,14 @@ components:
           type: number
           minimum: 0
           description: Handshake duration in milliseconds, including fractional milliseconds.
+        handshake_rx_bytes:
+          type: integer
+          minimum: 0
+          description: Socket bytes read during the TLS handshake, excluding STARTTLS plaintext and TCP/IP overhead.
+        handshake_tx_bytes:
+          type: integer
+          minimum: 0
+          description: Socket bytes written during the TLS handshake, excluding STARTTLS plaintext and TCP/IP overhead.
         http_ms:
           type: integer
           minimum: 0
@@ -296,6 +313,18 @@ components:
         key_exchange_group:
           type: string
           description: Negotiated TLS named group, when applicable.
+        key_exchange_class:
+          type: string
+          enum: [classical, post_quantum_hybrid]
+          description: Classification for recognized negotiated groups; unknown groups are omitted.
+        verified_chain_bytes:
+          type: integer
+          minimum: 0
+          description: Sum of DER certificate lengths in the first verified chain, including local roots.
+        peer_chain_bytes:
+          type: integer
+          minimum: 0
+          description: Sum of DER certificate lengths sent by the peer on a full handshake; omitted on resumed sessions.
         did_resume:
           type: boolean
           description: Whether this connection resumed a prior TLS session; absent from pre-M11 observations.

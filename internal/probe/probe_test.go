@@ -159,6 +159,9 @@ func TestRunRecordsSessionResumption(t *testing.T) {
 		second.TLS.DidResume == nil || !*second.TLS.DidResume {
 		t.Fatalf("resumption evidence = first %+v, second %+v", first.TLS, second.TLS)
 	}
+	if first.TLS.PeerChainBytes == nil || second.TLS.PeerChainBytes != nil || second.TLS.VerifiedChainBytes == nil {
+		t.Fatalf("resumption chain-size evidence = first %+v, second %+v", first.TLS, second.TLS)
+	}
 	if second.TLS.PeerCertificatesCount != 0 || len(second.TLS.VerifiedChain) == 0 {
 		t.Fatalf("resumed TLS evidence = %+v", second.TLS)
 	}

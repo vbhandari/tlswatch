@@ -56,6 +56,7 @@ const usage = `Usage:
   tlswatch diff     [-format human|json] BEFORE.json AFTER.json
   tlswatch diff     [-format human|json] -db FILE -from RUN_ID -to RUN_ID
   tlswatch serve-history -db FILE [-listen LOOPBACK-IP:PORT]
+  tlswatch serve-remote -db FILE -host HOST -server-cert FILE -server-key FILE -client-ca FILE [-listen IP:PORT]
 
 validate  strictly parse a profile and load its trust material; no network use
 check     observe endpoints with bounded concurrency, apply policy, and write reports/history
@@ -66,6 +67,7 @@ history   display recent stored checks and certificate/TLS drift
 inspect   inspect a certificate bundle, private key, or PKCS#10 request offline
 diff      compare check reports or two SQLite history runs
 serve-history serve read-only history over loopback HTTP
+serve-remote  serve read-only history over mutually authenticated TLS
 
 Exit codes: 0 success/no regressions, 1 policy failure or regression,
 2 usage, input, material, database, or report-writing error.
@@ -106,6 +108,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		code, err = diffCommand(args[1:], stdout, stderr)
 	case "serve-history":
 		err = serveHistory(ctx, args[1:], stdout, stderr)
+	case "serve-remote":
+		err = serveRemote(ctx, args[1:], stdout, stderr)
 	case "help", "-h", "-help", "--help":
 		fmt.Fprint(stdout, usage)
 		return exitPass

@@ -1,4 +1,4 @@
-# Disposable certificate lab (M1 through M16 and M18–M19)
+# Disposable certificate lab (M1 through M20)
 
 M1 implements **certificate generation only**, using Go's standard library.
 M2a adds a test-only HTTPS server and verified request using the generated
@@ -14,7 +14,9 @@ the lab's `ca.pem`, `client-chain.pem`, and `client-key.pem` are referenced by
 [`examples/lab.yaml`](../examples/lab.yaml). See the M2a through M12 sections
 below. M16 adds URI-only SPIFFE SVIDs and an mTLS profile example.
 M18 adds concurrent checking and CI report exporters; M19 adds supervised
-monitoring and signed transition notifications.
+monitoring and signed transition notifications. M17 compares hybrid and
+classical key exchange; M20 uses the disposable server and client credentials
+for an mTLS history listener.
 
 ## Generate
 

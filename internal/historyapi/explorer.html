@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TLS Watch history explorer</title>
+  <link rel="stylesheet" href="/explorer.css">
+  <script src="/explorer.js" defer></script>
+</head>
+<body>
+  <main>
+    <h1>TLS Watch history explorer</h1>
+    <p>Read-only timeline. Select a check to inspect its chain and drift.</p>
+    <form id="filters">
+      <label for="endpoint">Endpoint name</label>
+      <input id="endpoint" maxlength="512" placeholder="All endpoints">
+      <button type="submit">Show history</button>
+    </form>
+    <p id="status" role="status" aria-live="polite"></p>
+    <div class="columns">
+      <section>
+        <h2>Timeline</h2>
+        <ol id="timeline"></ol>
+        <button id="more" type="button" hidden>Load older checks</button>
+      </section>
+      <section aria-live="polite">
+        <h2>Check details</h2>
+        <div id="details">Select a check.</div>
+      </section>
+    </div>
+  </main>
+</body>
+</html>

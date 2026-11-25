@@ -60,6 +60,7 @@ type Endpoint struct {
 	Timeout           Duration           `yaml:"timeout"`
 	ALPN              []string           `yaml:"alpn"`
 	ResumeSessions    bool               `yaml:"resume_sessions"`
+	KeyExchange       string             `yaml:"key_exchange"`
 	Revocation        Revocation         `yaml:"revocation"`
 	Trust             Trust              `yaml:"trust"`
 	ClientCertificate *ClientCertificate `yaml:"client_certificate"`
@@ -108,6 +109,8 @@ type Policy struct {
 	MinOCSPRemainingValidity   Duration `yaml:"min_ocsp_remaining_validity"`
 	ForbidRevokedStatus        bool     `yaml:"forbid_revoked_status"`
 	MinSCTCount                int      `yaml:"min_sct_count"`
+	RequirePQKeyExchange       bool     `yaml:"require_pq_key_exchange"`
+	MaxChainBytes              *int     `yaml:"max_chain_bytes"`
 }
 
 // Public key algorithm names as reported by crypto/x509.
@@ -269,6 +272,17 @@ func (e *Endpoint) validate(baseDir string) []error {
 	case "", "postgres", "smtp", "imap":
 	default:
 		add("starttls: must be postgres, smtp, or imap")
+	}
+	switch e.KeyExchange {
+	case "", "classical", "pq_preferred":
+	default:
+		add("key_exchange: must be classical or pq_preferred")
+	}
+	if e.KeyExchange == "classical" && e.Policy.RequirePQKeyExchange {
+		add("key_exchange: classical conflicts with policy.require_pq_key_exchange")
+	}
+	if e.Policy.MaxChainBytes != nil && (*e.Policy.MaxChainBytes < 1 || *e.Policy.MaxChainBytes > 1<<30) {
+		add("policy.max_chain_bytes: must be from 1 to 1073741824")
 	}
 	hasSPIFFEID := e.SPIFFEID != ""
 	hasSPIFFETrustDomain := e.SPIFFETrustDomain != ""

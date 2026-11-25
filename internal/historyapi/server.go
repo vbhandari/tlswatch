@@ -2,6 +2,7 @@ package historyapi
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
@@ -44,6 +45,29 @@ func Serve(ctx context.Context, listener net.Listener, handler http.Handler) err
 	tcpAddr, ok := listener.Addr().(*net.TCPAddr)
 	if !ok || tcpAddr == nil || tcpAddr.IP == nil || !tcpAddr.IP.IsLoopback() {
 		return errors.New("history API requires a loopback TCP listener")
+	}
+	return serve(ctx, listener, handler)
+}
+
+// ServeRemote requires TLS 1.3 and authenticated client certificates.
+func ServeRemote(ctx context.Context, listener net.Listener, handler http.Handler, config *tls.Config) error {
+	if listener == nil {
+		return errors.New("server listener is required")
+	}
+	if _, ok := listener.Addr().(*net.TCPAddr); !ok {
+		return errors.New("remote history API requires a TCP listener")
+	}
+	if config == nil || config.MinVersion != tls.VersionTLS13 || config.MaxVersion != tls.VersionTLS13 ||
+		config.ClientAuth != tls.RequireAndVerifyClientCert || config.ClientCAs == nil ||
+		len(config.Certificates) == 0 {
+		return errors.New("remote history API requires TLS 1.3, a server certificate, and verified client certificates")
+	}
+	return serve(ctx, tls.NewListener(listener, config.Clone()), handler)
+}
+
+func serve(ctx context.Context, listener net.Listener, handler http.Handler) error {
+	if ctx == nil {
+		return errors.New("server context is required")
 	}
 	if handler == nil {
 		return errors.New("server handler is required")

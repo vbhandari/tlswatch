@@ -38,13 +38,15 @@ const (
 	RuleAllowedCipherSuite    = "allowed_cipher_suites"
 	RuleForwardSecrecy        = "forward_secrecy"
 	RuleMaxHandshakeDuration  = "max_handshake_duration"
-	RuleSPIFFEIdentity       = "spiffe_identity"
+	RuleSPIFFEIdentity        = "spiffe_identity"
 	RuleOCSPStaple            = "ocsp_staple"
 	RuleOCSPRemainingValidity = "min_ocsp_remaining_validity"
 	RuleRevocationStatus      = "forbid_revoked_status"
 	RuleActiveRevocation      = "active_revocation"
 	RuleMinSCTCount           = "min_sct_count"
 	RuleReplicaConsistency    = "replica_consistency"
+	RulePQKeyExchange         = "require_pq_key_exchange"
+	RuleMaxChainBytes         = "max_chain_bytes"
 )
 
 const skipped = "not evaluated: no verified TLS handshake"
@@ -129,6 +131,30 @@ func Evaluate(e profile.Endpoint, obs probe.Observation, now time.Time) Result {
 			add(RuleForwardSecrecy, Pass, "negotiated %s with forward secrecy", tlsState.CipherSuite)
 		default:
 			add(RuleForwardSecrecy, Fail, "negotiated %s does not provide forward secrecy", tlsState.CipherSuite)
+		}
+	}
+	if e.Policy.RequirePQKeyExchange {
+		switch {
+		case tlsState == nil:
+			add(RulePQKeyExchange, Skip, skipped)
+		case tlsState.KeyExchangeClass == "":
+			add(RulePQKeyExchange, Fail, "negotiated key exchange group is unavailable or unrecognized")
+		case tlsState.KeyExchangeClass == "post_quantum_hybrid":
+			add(RulePQKeyExchange, Pass, "negotiated hybrid post-quantum group %s", tlsState.KeyExchangeGroup)
+		default:
+			add(RulePQKeyExchange, Fail, "negotiated non-hybrid group %s", tlsState.KeyExchangeGroup)
+		}
+	}
+	if max := e.Policy.MaxChainBytes; max != nil {
+		switch {
+		case tlsState == nil:
+			add(RuleMaxChainBytes, Skip, skipped)
+		case tlsState.VerifiedChainBytes == nil:
+			add(RuleMaxChainBytes, Fail, "verified chain size is unavailable")
+		case *tlsState.VerifiedChainBytes > *max:
+			add(RuleMaxChainBytes, Fail, "verified chain is %d DER bytes, maximum %d", *tlsState.VerifiedChainBytes, *max)
+		default:
+			add(RuleMaxChainBytes, Pass, "verified chain is %d DER bytes, maximum %d", *tlsState.VerifiedChainBytes, *max)
 		}
 	}
 

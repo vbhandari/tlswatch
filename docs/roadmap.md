@@ -201,6 +201,8 @@ Modern cloud-native and zero-trust platforms (Istio, Envoy, Linkerd, SPIRE) auth
 
 ### M17: Post-Quantum Cryptography (PQC) readiness and handshake budgets
 
+**Status: implemented.** See the [PQC profile guide](profiles.md#post-quantum-readiness-m17).
+
 #### Domain concept
 To defend against "harvest now, decrypt later" adversaries, modern TLS stacks (including Go's `crypto/tls`) support hybrid post-quantum key exchange such as **`X25519MLKEM768`** (combining classical `X25519` with NIST ML-KEM-768). While hybrid key exchange works transparently over TLS 1.3 when both peers support it, post-quantum keys, key shares, and future PQ certificates (`ML-DSA`) are significantly larger on the wire. Oversized handshakes or certificate chains can stall behind legacy firewalls, load balancers, or middleboxes that assume a ClientHello or ServerHello fits in a single TCP packet.
 
@@ -243,6 +245,8 @@ To defend against "harvest now, decrypt later" adversaries, modern TLS stacks (i
 ---
 
 ### M20 (`v1.0`): mTLS-secured remote history API and posture explorer
+
+**Status: implemented.** See the [remote history and explorer guide](history-api.md#remote-mtls-and-explorer-m20).
 
 #### What to build
 - **Secured remote listener (`tlswatch serve-remote`):**

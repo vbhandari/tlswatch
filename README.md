@@ -6,7 +6,7 @@ Server authentication is distinct from application behavior and authorization.
 The first target is a native Windows, Linux, and macOS CLI with a reproducible
 Go-generated HTTPS lab, starting with TLS 1.3.
 
-**Current checkpoint: M19 (continuous monitoring and transition alerts).**
+**Current checkpoint: M20 (remote mTLS history and posture explorer).**
 The `labcerts` command generates a disposable three-tier lab PKI (root CA,
 intermediate CA, localhost server, client-auth certificate, and URI-only
 SPIFFE server/client SVIDs) plus invalid-chain fixtures, and `labserver` serves
@@ -29,10 +29,11 @@ for every resolved DNS address and bounded PostgreSQL, SMTP, and IMAP TLS
 upgrades. M15 adds offline certificate, private-key, and PKCS#10 CSR
 inspection plus report/history diffing. M16 adds exact SPIFFE ID or
 trust-domain verification, URI SAN evidence, DNS-verified SNI overrides, and
-mTLS SVID fixtures. M18 adds opt-in bounded concurrency and JUnit XML, SARIF,
-and OpenMetrics outputs. M19 adds supervised continuous monitoring, retention,
-credential reloads, and signed transition webhooks. M17 post-quantum support
-and M20 remote API work remain on the roadmap.
+mTLS SVID fixtures. M17 adds hybrid post-quantum readiness and handshake
+budgets. M18 adds opt-in bounded concurrency and JUnit XML, SARIF, and
+OpenMetrics outputs. M19 adds supervised continuous monitoring, retention,
+credential reloads, and signed transition webhooks. M20 adds a separately
+secured remote history listener and embedded read-only explorer.
 
 ## Setup
 
@@ -108,7 +109,9 @@ and limits are documented in the [profile and report reference](docs/profiles.md
 per-profile retention, and optional signed transition alerts; see the
 [monitor guide](docs/profiles.md#continuous-monitoring-m19).
 `serve-history` exposes the existing database read-only on `127.0.0.1:8080`;
-see the [history API contract](docs/history-api.md).
+`serve-remote` provides a separate TLS 1.3 mTLS listener. Both offer a
+read-only explorer at `/explorer`; see the
+[history API and security guide](docs/history-api.md).
 Revocation lookups are passive by default; the
 [profile reference](docs/profiles.md#revocation-and-transparency-m13) explains
 the loopback-only opt-in and the limits of unverified SCT counts.
@@ -148,8 +151,8 @@ Start with the [milestone guide](docs/README.md),
 review, runnable evidence once code exists, and teach-back questions before
 advancing.
 
-**M0 to M16 and M18–M19 are implemented; M17 remains on the roadmap.** The deferred end-of-project
-teaching review in the [learning notes](docs/learning-notes.md).
+**M0 through M20 are implemented.** The end-of-project teaching review remains
+in the [learning notes](docs/learning-notes.md).
 Integration tests create their certificates in temporary directories; they do
 not require the manual `lab/generated/` output. Never commit private lab keys
 or install the lab CA into OS trust.

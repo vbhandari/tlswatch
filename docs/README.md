@@ -13,10 +13,11 @@ policy rules, and the runnable `labserver`, M11 adds handshake negotiation
 evidence, timing, and policy, M12 adds a bounded loopback-only TLS posture
 audit, M13 adds revocation and transparency evidence, M14 adds DNS fan-out
 and STARTTLS, and M15 adds offline artifact inspection and report diffing.**
-M16 adds SPIFFE workload identity. M18 adds bounded concurrent checks and
+M16 adds SPIFFE workload identity. M17 adds PQ readiness and handshake budgets.
+M18 adds bounded concurrent checks and
 JUnit XML, SARIF, and OpenMetrics reports. M19 adds supervised continuous
-monitoring and transition webhooks. M0 foundations are retained. M17
-post-quantum support and remote API access remain on the roadmap.
+monitoring and transition webhooks. M20 adds an mTLS remote API and read-only
+explorer. M0 foundations are retained.
 See the root [README](../README.md#setup) for cross-platform setup and module
 inspection commands. Go 1.27.0 is the baseline; install its latest stable patch
 or a newer supported stable release.
@@ -28,7 +29,7 @@ reproducible Go-generated HTTPS/TLS 1.3 lab; profiles can also allow TLS 1.2.
 
 ## Release checkpoints
 
-M0 through M16 and M18–M19 are implemented; M17 remains planned.
+M0 through M20 are implemented.
 
 | Release | Small checkpoints |
 | --- | --- |
@@ -38,18 +39,17 @@ M0 through M16 and M18–M19 are implemented; M17 remains planned.
 | v0.4 | **M8:** bounded continuous checks. **M9:** loopback read-only history API. |
 | v0.5 | **M10:** multi-tier PKI chains, X.509 key anatomy, and `labserver`. **M11:** ALPN, named groups, session resumption, phase timings, and handshake policy. **M12:** bounded multi-handshake audit (loopback only). |
 | v0.6 | **M13:** OCSP, CRL metadata, and Certificate Transparency. **M14:** multi-IP DNS and STARTTLS adapters. **M15:** offline certificate/CSR inspection and report diffing. |
-| v0.7 | **M16:** SPIFFE / X.509-SVID URI SANs, workload identity policy, and mTLS lab credentials. |
+| v0.7 | **M16:** SPIFFE / X.509-SVID URI SANs, workload identity policy, and mTLS lab credentials. **M17:** PQ readiness and handshake budgets. |
 | v0.8 | **M18:** bounded concurrent checks and JUnit XML / SARIF / OpenMetrics outputs. **M19:** continuous monitoring, retention, and transition alerts. |
+| v1.0 | **M20:** mTLS remote history API and read-only posture explorer. |
 
-Post-quantum testing and later fleet/service work remain optional future work;
-see the [future roadmap](roadmap.md) for planned M17 and M20 directions. This
-roadmap does not authorize starting the next milestone.
+See the [roadmap](roadmap.md) for milestone scope and domain context.
 
 At every checkpoint, review the small diff, inspect runnable evidence once code
 exists, and answer the teach-back questions in [learning notes](learning-notes.md).
 Pause for review before advancing; each approval applies only to the next small
-checkpoint. M0 evidence was module/documentation inspection; M1 through M16
-and M18–M19 have runnable tests.
+checkpoint. M0 evidence was module/documentation inspection; M1 through M20
+have runnable tests.
 
 ## Testing and CI
 
@@ -320,6 +320,13 @@ contract describe the added identity evidence. See [the SPIFFE profile
 guide](profiles.md#spiffe-workload-identity-m16) and [lab
 instructions](../lab/README.md#m16-spiffe-workload-identity).
 
+## M17 evidence
+
+Live TLS tests negotiate hybrid and classical groups, exercise classical
+fallback, and retain byte counts on a failed handshake. Profile and policy
+tests cover invalid combinations, unknown evidence, and exact chain-size
+thresholds. See the [PQC profile guide](profiles.md#post-quantum-readiness-m17).
+
 ## M18 evidence
 
 `check` and finite `watch` accept `-concurrency N` (default 1, maximum 32).
@@ -353,5 +360,13 @@ CA rotation and invalid reloads, cancellation, retention, transaction
 rollback, persistence across restart, and webhook signature and retry.
 See the [monitor guide](profiles.md#continuous-monitoring-m19).
 
-**M0 to M16 and M18–M19 are implemented; M17 remains planned.** The deferred
-project teaching review is recorded in [learning notes](learning-notes.md).
+## M20 evidence
+
+Remote listener tests reject missing or untrusted client certificates, TLS 1.2,
+and mismatched hosts, while allowing authenticated read-only history access.
+The embedded explorer uses the existing history API, validates Host before
+serving assets, and displays untrusted certificate data as text. See the
+[remote history and explorer guide](history-api.md#remote-mtls-and-explorer-m20).
+
+**M0 through M20 are implemented.** The project teaching review is recorded in
+[learning notes](learning-notes.md).

@@ -25,6 +25,7 @@ import (
 	"os"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/vbhandari/tlswatch/internal/probe/starttls"
@@ -96,18 +97,23 @@ const MaxResolvedAddresses = 32
 
 // Timings records how long each attempted network phase took, in milliseconds.
 type Timings struct {
-	DNSMS       *int64   `json:"dns_ms,omitempty"`
-	ConnectMS   *int64   `json:"connect_ms,omitempty"`
-	HandshakeMS *float64 `json:"handshake_ms,omitempty"`
-	HTTPMS      *int64   `json:"http_ms,omitempty"`
+	DNSMS            *int64   `json:"dns_ms,omitempty"`
+	ConnectMS        *int64   `json:"connect_ms,omitempty"`
+	HandshakeMS      *float64 `json:"handshake_ms,omitempty"`
+	HandshakeRXBytes *int64   `json:"handshake_rx_bytes,omitempty"`
+	HandshakeTXBytes *int64   `json:"handshake_tx_bytes,omitempty"`
+	HTTPMS           *int64   `json:"http_ms,omitempty"`
 }
 
 // TLSState is present only when a handshake completed with a verified chain.
 type TLSState struct {
-	Version          string `json:"version"`
-	CipherSuite      string `json:"cipher_suite"`
-	ALPN             string `json:"alpn,omitempty"`
-	KeyExchangeGroup string `json:"key_exchange_group,omitempty"`
+	Version            string `json:"version"`
+	CipherSuite        string `json:"cipher_suite"`
+	ALPN               string `json:"alpn,omitempty"`
+	KeyExchangeGroup   string `json:"key_exchange_group,omitempty"`
+	KeyExchangeClass   string `json:"key_exchange_class,omitempty"`
+	VerifiedChainBytes *int   `json:"verified_chain_bytes,omitempty"`
+	PeerChainBytes     *int   `json:"peer_chain_bytes,omitempty"`
 	// DidResume is nil for observations recorded before resumption was tracked.
 	DidResume *bool `json:"did_resume,omitempty"`
 	// PeerCertificatesCount is how many certificates the server sent on the
@@ -190,6 +196,12 @@ func Prepare(e profile.Endpoint) (*Target, error) {
 		ServerName: e.ServerName,
 		MinVersion: tls.VersionTLS12,
 		NextProtos: append([]string(nil), e.ALPN...),
+	}
+	switch e.KeyExchange {
+	case "classical":
+		cfg.CurvePreferences = []tls.CurveID{tls.X25519, tls.CurveP256, tls.CurveP384, tls.CurveP521}
+	case "pq_preferred":
+		cfg.CurvePreferences = []tls.CurveID{tls.X25519MLKEM768, tls.X25519, tls.CurveP256, tls.CurveP384, tls.CurveP521}
 	}
 	if e.ResumeSessions {
 		cfg.ClientSessionCache = tls.NewLRUClientSessionCache(64)
@@ -292,10 +304,13 @@ func runOne(ctx context.Context, t *Target, dialer Dialer, address string) (obs 
 		presented = true
 		return &t.config.Certificates[0], nil
 	}
-	conn := tls.Client(raw, cfg)
+	counted := &handshakeConn{Conn: raw}
+	conn := tls.Client(counted, cfg)
 	defer conn.Close()
 	handshakeStart := time.Now()
 	err = conn.HandshakeContext(ctx)
+	rx, tx := counted.rx.Load(), counted.tx.Load()
+	obs.Timings.HandshakeRXBytes, obs.Timings.HandshakeTXBytes = &rx, &tx
 	handshakeMS := float64(time.Since(handshakeStart)) / float64(time.Millisecond)
 	obs.Timings.HandshakeMS = &handshakeMS
 	if err != nil {
@@ -316,11 +331,21 @@ func runOne(ctx context.Context, t *Target, dialer Dialer, address string) (obs 
 	}
 	if state.CurveID != 0 {
 		obs.TLS.KeyExchangeGroup = state.CurveID.String()
+		switch state.CurveID {
+		case tls.X25519MLKEM768, tls.SecP256r1MLKEM768, tls.SecP384r1MLKEM1024:
+			obs.TLS.KeyExchangeClass = "post_quantum_hybrid"
+		case tls.X25519, tls.CurveP256, tls.CurveP384, tls.CurveP521:
+			obs.TLS.KeyExchangeClass = "classical"
+		}
 	}
 	if !state.DidResume {
 		obs.TLS.PeerCertificatesCount = len(state.PeerCertificates)
+		bytes := certificateBytes(state.PeerCertificates)
+		obs.TLS.PeerChainBytes = &bytes
 	}
 	if len(state.VerifiedChains) > 0 {
+		bytes := certificateBytes(state.VerifiedChains[0])
+		obs.TLS.VerifiedChainBytes = &bytes
 		obs.TLS.VerifiedChain = summarize(state.VerifiedChains[0])
 		obs.TLS.Lifecycle = observeLifecycle(ctx, state, e.Revocation.Mode)
 		if !state.DidResume {
@@ -355,6 +380,31 @@ func runOne(ctx context.Context, t *Target, dialer Dialer, address string) (obs 
 	}
 	obs.HTTP = &HTTPResult{Path: e.HTTP.Path, Status: status}
 	return obs
+}
+
+type handshakeConn struct {
+	net.Conn
+	rx, tx atomic.Int64
+}
+
+func (c *handshakeConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	c.rx.Add(int64(n))
+	return n, err
+}
+
+func (c *handshakeConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	c.tx.Add(int64(n))
+	return n, err
+}
+
+func certificateBytes(certs []*x509.Certificate) int {
+	total := 0
+	for _, cert := range certs {
+		total += len(cert.Raw)
+	}
+	return total
 }
 
 func runAll(ctx context.Context, t *Target, dialer Dialer, resolver Resolver) (obs Observation) {

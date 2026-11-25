@@ -14,8 +14,8 @@ import (
 )
 
 // SchemaVersion changes whenever the report shape or a field's meaning changes.
-// Version 7 adds SPIFFE URI SANs and identity verification evidence.
-const SchemaVersion = 7
+// Version 8 adds handshake byte counts and post-quantum evidence.
+const SchemaVersion = 8
 
 // Report is the top-level JSON document.
 type Report struct {

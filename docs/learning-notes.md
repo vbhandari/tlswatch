@@ -625,9 +625,8 @@ report schema.
    probes run concurrently?
 6. Why do the new report formats not require a JSON schema-version increment?
 
-**Review gate:** inspect concurrency and serializer tests before approving
-the next milestone. M17 remains planned; the deferred end-of-project teaching
-review remains.
+**Review gate:** inspect concurrency and serializer tests. The deferred
+end-of-project teaching review remains.
 
 ## M19: continuous monitoring and transition alerts
 
@@ -656,5 +655,36 @@ Retention can remove older drift baselines and does not compact the database.
    prevent replay from becoming duplicate work?
 6. What happens to monitoring when a webhook remains unavailable?
 
-**Review gate:** review the outbox, retention, rotation, and delivery tests
-before approving M20. M17 and the end-of-project teaching review remain.
+**Review gate:** review the outbox, retention, rotation, and delivery tests.
+
+## M17: post-quantum readiness
+
+The `pq_preferred` profile mode offers hybrid `X25519MLKEM768` as well as
+classical groups; `classical` excludes hybrid groups. Hybrid preference can
+fall back to classical, so a separate policy is needed to require hybrid
+negotiation. A failed handshake retains its socket-byte counts for diagnosis.
+The verified-chain and peer-chain byte sizes sum certificate DER payloads;
+they are not the encrypted TLS Certificate-message size. Resumption can
+reuse a verified chain without sending certificates again.
+
+### M17 teach-back
+
+1. Why does offering a hybrid group not prove the peer negotiated one?
+2. How can comparing hybrid and classical failures help diagnose a middlebox?
+3. Why can socket-byte counts differ from the sum of DER certificate sizes?
+4. Why does a resumed session omit the peer-chain byte count?
+
+## M20: remote mTLS and history explorer
+
+`serve-history` remains loopback-only and unauthenticated. `serve-remote`
+separately requires TLS 1.3, a server certificate, and a client certificate
+verified against explicit roots. Any client authenticated by those roots has
+the same read-only access; mTLS alone is not granular authorization. Both
+listeners expose the same-origin, read-only explorer and history API.
+
+### M20 teach-back
+
+1. Why does the local API remain loopback-only even though a remote mode exists?
+2. What does mTLS authenticate, and what access control does it not provide?
+3. Why does a remote listener validate its expected host and certificate?
+4. Why should browser-rendered certificate names be treated as untrusted text?

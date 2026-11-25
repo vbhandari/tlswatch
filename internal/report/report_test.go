@@ -92,7 +92,7 @@ func TestReportIncludesSPIFFEEvidence(t *testing.T) {
 		t.Fatal(err)
 	}
 	tls := doc.Results[0].Observation.TLS
-	if doc.SchemaVersion != 7 || tls.SPIFFEIdentity.MatchedURI != identity ||
+	if doc.SchemaVersion != SchemaVersion || tls.SPIFFEIdentity.MatchedURI != identity ||
 		len(tls.VerifiedChain) != 1 || len(tls.VerifiedChain[0].URISANs) != 1 ||
 		tls.VerifiedChain[0].URISANs[0] != identity {
 		t.Fatalf("SPIFFE report evidence = %+v (schema %d)", tls, doc.SchemaVersion)
