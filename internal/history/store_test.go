@@ -37,6 +37,120 @@ func testRun(at time.Time, version, fingerprint string) report.Report {
 	return report.New("profile.yaml", at, []report.Result{result})
 }
 
+func replicaRun(at time.Time, replicas map[string]string) report.Report {
+	observations := make([]probe.ReplicaObservation, 0, len(replicas))
+	for address, fingerprint := range replicas {
+		observations = append(observations, probe.ReplicaObservation{
+			Address: address,
+			TLS: &probe.TLSState{Version: "1.3", CipherSuite: "TLS_AES_128_GCM_SHA256",
+				VerifiedChain: []probe.Certificate{{SHA256: fingerprint}}},
+		})
+	}
+	return report.New("profile.yaml", at, []report.Result{{
+		Endpoint: "replicas", Decision: policy.Pass, Observation: probe.Observation{
+			Endpoint: "replicas", Address: "replicas.example:443", ServerName: "replicas.example",
+			StartedAt: at, Replicas: observations,
+		},
+	}})
+}
+
+func TestRecordReportsPerReplicaDrift(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "replica-history.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	at := time.Date(2026, 11, 24, 12, 0, 0, 0, time.UTC)
+	first := replicaRun(at, map[string]string{"127.0.0.1:443": "leaf-a", "127.0.0.2:443": "leaf-a"})
+	if err := store.Record(&first); err != nil {
+		t.Fatal(err)
+	}
+	second := replicaRun(at.Add(time.Minute), map[string]string{"127.0.0.1:443": "leaf-b", "127.0.0.3:443": "leaf-a"})
+	if err := store.Record(&second); err != nil {
+		t.Fatal(err)
+	}
+	drift := second.Results[0].Drift
+	if drift == nil || !drift.ComparedWith.Equal(at) || len(drift.Replicas) != 3 ||
+		second.Results[0].Decision != policy.Fail || second.Summary.Failed != 1 {
+		t.Fatalf("replica drift = %+v, result = %+v, summary = %+v", drift, second.Results[0], second.Summary)
+	}
+	want := map[string]string{
+		"127.0.0.1:443": report.DriftLeafCertificate,
+		"127.0.0.2:443": report.DriftReplicaRemoved,
+		"127.0.0.3:443": report.DriftReplicaAdded,
+	}
+	for _, replica := range drift.Replicas {
+		if len(replica.Changes) != 1 || replica.Changes[0].Field != want[replica.Address] {
+			t.Errorf("replica drift = %+v", replica)
+		}
+	}
+	entries, err := store.History("replicas", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Result.Drift == nil || len(entries[0].Result.Drift.Replicas) != 3 {
+		t.Fatalf("persisted replica drift = %+v", entries)
+	}
+}
+
+func TestRunResultsReturnsOneSnapshotInEndpointOrder(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "run-results.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	at := time.Date(2026, 11, 24, 12, 0, 0, 0, time.UTC)
+	run := report.New("profile.yaml", at, []report.Result{
+		{Endpoint: "z-endpoint", Decision: policy.Pass, Observation: probe.Observation{Endpoint: "z-endpoint", StartedAt: at}},
+		{Endpoint: "a-endpoint", Decision: policy.Pass, Observation: probe.Observation{Endpoint: "a-endpoint", StartedAt: at}},
+	})
+	if err := store.Record(&run); err != nil {
+		t.Fatal(err)
+	}
+	recent, err := store.History("", 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(recent) != 2 || recent[0].RunID != recent[1].RunID {
+		t.Fatalf("recent entries = %+v", recent)
+	}
+	entries, err := store.RunResults(recent[0].RunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 2 || entries[0].Result.Endpoint != "a-endpoint" ||
+		entries[1].Result.Endpoint != "z-endpoint" || entries[0].Profile != "profile.yaml" {
+		t.Fatalf("run entries = %+v", entries)
+	}
+	if _, err := store.RunResults(9999); !errors.Is(err, ErrRunNotFound) {
+		t.Fatalf("missing run error = %v", err)
+	}
+}
+
+func TestFailedReplicaDoesNotReplaceVerifiedDriftBaseline(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "replica-baseline.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	at := time.Date(2026, 11, 24, 12, 0, 0, 0, time.UTC)
+	first := replicaRun(at, map[string]string{"127.0.0.1:443": "leaf-a"})
+	first.Results[0].Observation.Replicas = append(first.Results[0].Observation.Replicas, probe.ReplicaObservation{
+		Address: "127.0.0.2:443", Error: &probe.Failure{Stage: probe.StageHandshake, Kind: probe.KindUnknownAuthority},
+	})
+	if err := store.Record(&first); err != nil {
+		t.Fatal(err)
+	}
+	second := replicaRun(at.Add(time.Minute), map[string]string{"127.0.0.1:443": "leaf-a"})
+	if err := store.Record(&second); err != nil {
+		t.Fatal(err)
+	}
+	if second.Results[0].Drift == nil || len(second.Results[0].Drift.Replicas) != 0 ||
+		second.Results[0].Decision != policy.Pass {
+		t.Fatalf("failed replica replaced history baseline: %+v", second.Results[0])
+	}
+}
+
 func TestRecordPersistsHistoryAndReportsDrift(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "history.db")
 	store, err := Open(path)
@@ -115,6 +229,44 @@ func TestFailedObservationDoesNotReplaceDriftBaseline(t *testing.T) {
 	if drift == nil || !drift.ComparedWith.Equal(at) || len(drift.Changes) != 1 ||
 		drift.Changes[0].Field != "leaf_certificate_sha256" {
 		t.Fatalf("drift after failed check = %+v", drift)
+	}
+}
+
+func TestSPIFFEIdentityMismatchDoesNotReplaceVerifiedBaseline(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "history.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	at := time.Date(2026, 11, 22, 12, 0, 0, 0, time.UTC)
+	first := testRun(at, "1.3", "leaf-a")
+	if err := store.Record(&first); err != nil {
+		t.Fatal(err)
+	}
+
+	mismatch := testRun(at.Add(time.Minute), "1.3", "leaf-mismatch")
+	mismatch.Results[0].Observation.TLS.SPIFFEIdentity = &probe.SPIFFEIdentity{
+		Mode: "spiffe_id", Expected: "spiffe://prod.example.org/ns/payments/sa/checkout",
+		Matched: false,
+	}
+	mismatch.Results[0].Observation.Error = &probe.Failure{
+		Stage: probe.StageIdentity, Kind: probe.KindSPIFFEIdentity,
+		Message: "SPIFFE ID mismatch",
+	}
+	mismatch.Results[0].Decision = policy.Fail
+	if err := store.Record(&mismatch); err != nil {
+		t.Fatal(err)
+	}
+
+	recovered := testRun(at.Add(2*time.Minute), "1.3", "leaf-b")
+	if err := store.Record(&recovered); err != nil {
+		t.Fatal(err)
+	}
+	drift := recovered.Results[0].Drift
+	if drift == nil || !drift.ComparedWith.Equal(at) || len(drift.Changes) != 1 ||
+		drift.Changes[0].Field != "leaf_certificate_sha256" ||
+		drift.Changes[0].Previous != "leaf-a" || drift.Changes[0].Current != "leaf-b" {
+		t.Fatalf("drift after SPIFFE identity mismatch = %+v", drift)
 	}
 }
 

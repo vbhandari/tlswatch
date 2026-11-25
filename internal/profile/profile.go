@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/vbhandari/tlswatch/internal/spiffe"
 	"go.yaml.in/yaml/v3"
 )
 
@@ -52,13 +53,23 @@ type Endpoint struct {
 	Name              string             `yaml:"name"`
 	Address           string             `yaml:"address"`
 	ServerName        string             `yaml:"server_name"`
+	SPIFFEID          string             `yaml:"spiffe_id"`
+	SPIFFETrustDomain string             `yaml:"spiffe_trust_domain"`
+	Resolve           string             `yaml:"resolve"`
+	StartTLS          string             `yaml:"starttls"`
 	Timeout           Duration           `yaml:"timeout"`
 	ALPN              []string           `yaml:"alpn"`
 	ResumeSessions    bool               `yaml:"resume_sessions"`
+	Revocation        Revocation         `yaml:"revocation"`
 	Trust             Trust              `yaml:"trust"`
 	ClientCertificate *ClientCertificate `yaml:"client_certificate"`
 	HTTP              *HTTP              `yaml:"http"`
 	Policy            Policy             `yaml:"policy"`
+}
+
+// Revocation selects passive inspection or an explicitly enabled local lookup.
+type Revocation struct {
+	Mode string `yaml:"mode"`
 }
 
 // Trust names the explicit PEM roots used to verify the server. A CA file is
@@ -93,6 +104,10 @@ type Policy struct {
 	AllowedCipherSuites        []string `yaml:"allowed_cipher_suites"`
 	RequireForwardSecrecy      bool     `yaml:"require_forward_secrecy"`
 	MaxHandshakeDuration       Duration `yaml:"max_handshake_duration"`
+	RequireOCSPStaple          bool     `yaml:"require_ocsp_staple"`
+	MinOCSPRemainingValidity   Duration `yaml:"min_ocsp_remaining_validity"`
+	ForbidRevokedStatus        bool     `yaml:"forbid_revoked_status"`
+	MinSCTCount                int      `yaml:"min_sct_count"`
 }
 
 // Public key algorithm names as reported by crypto/x509.
@@ -241,8 +256,45 @@ func (e *Endpoint) validate(baseDir string) []error {
 	} else if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
 		add("address: port must be a number from 1 to 65535")
 	}
-	if e.ServerName == "" {
-		add("server_name: is required; it is the name verified against the certificate")
+	if e.Resolve != "" && e.Resolve != "all" {
+		add("resolve: must be all when set")
+	}
+	if e.Resolve == "all" {
+		host, _, err := net.SplitHostPort(e.Address)
+		if err == nil && net.ParseIP(host) != nil {
+			add("resolve: all requires a DNS hostname address")
+		}
+	}
+	switch e.StartTLS {
+	case "", "postgres", "smtp", "imap":
+	default:
+		add("starttls: must be postgres, smtp, or imap")
+	}
+	hasSPIFFEID := e.SPIFFEID != ""
+	hasSPIFFETrustDomain := e.SPIFFETrustDomain != ""
+	if hasSPIFFEID && hasSPIFFETrustDomain {
+		add("spiffe_id and spiffe_trust_domain are mutually exclusive")
+	}
+	if hasSPIFFEID {
+		if err := spiffe.ValidateID(e.SPIFFEID); err != nil {
+			add("spiffe_id: %v", err)
+		}
+	}
+	if hasSPIFFETrustDomain {
+		if err := spiffe.ValidateTrustDomain(e.SPIFFETrustDomain); err != nil {
+			add("spiffe_trust_domain: %v", err)
+		}
+	}
+	if !hasSPIFFEID && !hasSPIFFETrustDomain {
+		if e.ServerName == "" {
+			add("server_name: is required unless spiffe_id or spiffe_trust_domain is configured")
+		}
+	} else if e.ServerName != "" {
+		if net.ParseIP(e.ServerName) != nil {
+			add("server_name: SPIFFE SNI override must be a DNS name")
+		} else if err := spiffe.ValidateTrustDomain(e.ServerName); err != nil {
+			add("server_name: SPIFFE SNI override must be a DNS name: %v", err)
+		}
 	}
 	if e.ALPN != nil {
 		if len(e.ALPN) == 0 || len(e.ALPN) > MaxALPNProtocols {
@@ -265,6 +317,13 @@ func (e *Endpoint) validate(baseDir string) []error {
 	} else if e.Timeout.Duration <= 0 || e.Timeout.Duration > MaxTimeout {
 		add("timeout: must be greater than 0 and at most %s", MaxTimeout)
 	}
+	switch e.Revocation.Mode {
+	case "":
+		e.Revocation.Mode = "passive"
+	case "passive", "ocsp", "crl":
+	default:
+		add("revocation.mode: must be passive, ocsp, or crl")
+	}
 
 	if e.Trust.CAFile == "" {
 		add("trust.ca_file: is required; it names the PEM roots that verify the server")
@@ -280,6 +339,9 @@ func (e *Endpoint) validate(baseDir string) []error {
 	}
 
 	if h := e.HTTP; h != nil {
+		if e.StartTLS != "" {
+			add("http: cannot be combined with starttls")
+		}
 		u, err := url.ParseRequestURI(h.Path)
 		if err != nil || u.Scheme != "" || u.Host != "" || h.Path[0] != '/' {
 			add("http.path: must be an absolute request path such as /healthz")
@@ -298,6 +360,12 @@ func (e *Endpoint) validate(baseDir string) []error {
 	}
 	if e.Policy.MinRemainingValidity.IsSet() && e.Policy.MinRemainingValidity.Duration < 0 {
 		add("policy.min_remaining_validity: must not be negative")
+	}
+	if d := e.Policy.MinOCSPRemainingValidity; d.IsSet() && d.Duration < 0 {
+		add("policy.min_ocsp_remaining_validity: must not be negative")
+	}
+	if e.Policy.MinSCTCount < 0 || e.Policy.MinSCTCount > 1000 {
+		add("policy.min_sct_count: must be from 0 to 1000")
 	}
 	if algs := e.Policy.AllowedPublicKeyAlgorithms; algs != nil {
 		if len(algs) == 0 {

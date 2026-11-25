@@ -10,9 +10,13 @@ and JSON reports. M6 exercises certificate rotation, M7 adds local SQLite
 history and drift, M8 adds bounded repeated checks, M9 adds a loopback-only,
 read-only history API, M10 adds a three-tier lab PKI, X.509 key anatomy, chain
 policy rules, and the runnable `labserver`, M11 adds handshake negotiation
-evidence, timing, and policy, and M12 adds a bounded loopback-only TLS posture
-audit.** M0 foundations are retained. Remote API access and an always-on
-monitoring service are not implemented.
+evidence, timing, and policy, M12 adds a bounded loopback-only TLS posture
+audit, M13 adds revocation and transparency evidence, M14 adds DNS fan-out
+and STARTTLS, and M15 adds offline artifact inspection and report diffing.**
+M16 adds SPIFFE workload identity. M18 adds bounded concurrent checks and
+JUnit XML, SARIF, and OpenMetrics reports. M0 foundations are retained. M17
+post-quantum support, remote API access, and an always-on monitoring service
+remain on the roadmap.
 See the root [README](../README.md#setup) for cross-platform setup and module
 inspection commands. Go 1.27.0 is the baseline; install its latest stable patch
 or a newer supported stable release.
@@ -24,7 +28,7 @@ reproducible Go-generated HTTPS/TLS 1.3 lab; profiles can also allow TLS 1.2.
 
 ## Release checkpoints
 
-M0 through M12 are implemented.
+M0 through M16 and M18 are implemented; M17 remains planned.
 
 | Release | Small checkpoints |
 | --- | --- |
@@ -34,16 +38,18 @@ M0 through M12 are implemented.
 | v0.4 | **M8:** bounded continuous checks. **M9:** loopback read-only history API. |
 | v0.5 | **M10:** multi-tier PKI chains, X.509 key anatomy, and `labserver`. **M11:** ALPN, named groups, session resumption, phase timings, and handshake policy. **M12:** bounded multi-handshake audit (loopback only). |
 | v0.6 | **M13:** OCSP, CRL metadata, and Certificate Transparency. **M14:** multi-IP DNS and STARTTLS adapters. **M15:** offline certificate/CSR inspection and report diffing. |
+| v0.7 | **M16:** SPIFFE / X.509-SVID URI SANs, workload identity policy, and mTLS lab credentials. |
+| v0.8 | **M18:** bounded concurrent checks and JUnit XML / SARIF / OpenMetrics outputs. |
 
-SPIFFE and deliberate post-quantum testing are optional later work; see the
-[future roadmap](roadmap.md) for planned M13–M20 directions. This roadmap does
-not authorize starting the next milestone.
+Post-quantum testing and later fleet/service work remain optional future work;
+see the [future roadmap](roadmap.md) for planned M17, M19, and M20 directions. This
+roadmap does not authorize starting the next milestone.
 
 At every checkpoint, review the small diff, inspect runnable evidence once code
 exists, and answer the teach-back questions in [learning notes](learning-notes.md).
 Pause for review before advancing; each approval applies only to the next small
-checkpoint. M0 evidence was module/documentation inspection; M1 through M12
-have runnable tests.
+checkpoint. M0 evidence was module/documentation inspection; M1 through M16
+and M18 have runnable tests.
 
 ## Testing and CI
 
@@ -52,8 +58,8 @@ from M1. CI checks gofmt, build, vet, and tests on Windows/Linux/macOS.
 Use native Go test output and `go test -json` first.
 Since M5, each CI run also uploads `go test -json` output and a JSON report
 produced against in-process lab endpoints as the `tlswatch-<os>` artifact.
-JUnit is optional future XML report interoperability, not a Java dependency
-or a replacement Go test framework.
+M18 adds JUnit XML report interoperability without introducing a Java
+dependency or replacing the Go test framework.
 
 ## M2 and M3 evidence
 
@@ -232,5 +238,105 @@ Audit reports use their own `schema_version: 1`; they are distinct from check
 reports and are not written to SQLite history. A failed posture rule exits 1;
 inconclusive required probes exit 2. See the [audit instructions](../lab/README.md#m12-bounded-local-tls-posture-audit).
 
-**M0 to M12 are implemented.** The deferred project teaching review is recorded
-in [learning notes](learning-notes.md).
+## M13 evidence
+
+Verified checks record leaf OCSP and CRL URLs, Must-Staple, embedded SCT
+count/timestamps, and authenticated, freshness-checked OCSP staple evidence.
+SCT signatures and inclusion are not verified; Must-Staple is metadata unless
+an explicit policy requires a staple. Optional `ocsp` and `crl` modes make one
+bounded lookup to a literal loopback URL and fail their active finding when
+current good status cannot be established. Passive mode makes no additional
+connections. Tests use disposable signers and local responders for good,
+revoked, stale, malformed, unauthorized, and unavailable evidence.
+Report schema 5 added lifecycle evidence; schema 6 adds per-IP replica
+observations and history drift. Old history remains readable without a database
+migration. See [profiles and reports](profiles.md#revocation-and-transparency-m13).
+
+## M14 evidence
+
+`resolve: all` resolves a DNS address once, probes each deduplicated IP
+sequentially with the same verified `server_name`, and shares the profile's
+timeout budget across DNS and all replicas. Reports preserve each IP's
+handshake, HTTP, timing and error evidence. Policy runs for every replica and
+fails if any replica fails; a separate consistency finding detects differing
+TLS parameters or certificate chains. With history enabled, per-IP TLS and
+certificate changes, and replica additions/removals, are compared with the
+previous run and fail the finding. Fan-out always uses fresh sessions.
+
+The `starttls` profile setting enables the PostgreSQL SSLRequest, SMTP
+EHLO/STARTTLS, or IMAP tagged STARTTLS exchange before the standard verified
+TLS handshake. Refusals and malformed or oversized replies fail as protocol
+evidence; no HTTP request is sent on a STARTTLS endpoint. Tests exercise all
+three TLS upgrades and a stripped SMTP STARTTLS response with local servers.
+See the [M14 profile guide](profiles.md#dns-fan-out-and-starttls-m14).
+
+## M15 evidence
+
+`tlswatch inspect` parses PEM/DER certificate chains, supported private keys,
+and PKCS#10 CSRs without network use. It summarizes certificate SANs, EKUs,
+validity, and public-key fingerprints; chain links check issuer names,
+signatures, CA status, and AKI/SKI when both identifiers are present. This is
+not trust-anchor verification (`trust_verified` is always false). With a
+private key supplied inline or through `-key`, only its public component is
+compared to the first certificate or CSR; serialized output never includes
+private-key material. Human and schema-versioned JSON formats are available.
+
+`tlswatch diff BEFORE.json AFTER.json` or
+`tlswatch diff -db FILE -from RUN_ID -to RUN_ID` compares endpoint decisions,
+certificate fingerprints, and negotiated TLS fields, including replica IPs.
+It distinguishes pass-to-fail regressions and fail-to-pass recoveries from
+informational certificate rotations and TLS parameter shifts. Database
+snapshots are read through the existing read-only SQLite path.
+
+```text
+go run ./cmd/tlswatch inspect -format json -key lab/generated/server-key.pem lab/generated/server-chain.pem
+go run ./cmd/tlswatch diff before.json after.json
+go run ./cmd/tlswatch diff -db tlswatch.db -from 1 -to 3
+```
+
+Tests cover PEM and DER certificates, key matching and non-disclosure, CSR
+signatures, malformed inputs, report-file diffing, replica evidence, and
+SQLite run selection. Exit code `1` signals an invalid inspected artifact or a
+diff regression; `2` signals invalid input or an operational error.
+
+## M16 evidence
+
+SPIFFE profiles can require an exact `spiffe_id` or any valid URI SAN in a
+`spiffe_trust_domain`. Every certificate summary records its URI SANs. The
+identity check runs only after verification against the explicit profile CA;
+with `server_name` omitted, a custom verifier applies chain, validity,
+server-auth usage, and constraint checks without requiring a DNS SAN. An
+optional `server_name` remains a DNS-verified SNI override. A mismatch stops
+before HTTP, receives its own policy finding, and cannot replace a verified
+history baseline.
+
+`labcerts` generates server and client SVIDs with URI-only server identity and
+intermediate-bearing chains. Probe tests cover URI-only handshakes, SNI
+overrides, DNS mismatch, untrusted chains, mTLS client SVIDs, and the absence
+of an HTTP request after an identity mismatch. Policy, profile, history, and
+generator tests cover exact-ID/trust-domain matching, suffix lookalikes,
+schema evidence, and baseline exclusion. Report schema 7 and the OpenAPI
+contract describe the added identity evidence. See [the SPIFFE profile
+guide](profiles.md#spiffe-workload-identity-m16) and [lab
+instructions](../lab/README.md#m16-spiffe-workload-identity).
+
+## M18 evidence
+
+`check` and finite `watch` accept `-concurrency N` (default 1, maximum 32).
+The worker pool passes cancellation through to active probes and writes each
+result into its original profile slot, so report and history ordering is
+stable. Each completed check cycle is recorded in one SQLite history
+transaction after all ordered results are collected.
+
+`check` can write JUnit XML (`-junit`), SARIF 2.1.0 (`-sarif`), and
+OpenMetrics (`-metrics`) alongside JSON. JUnit emits one testcase per
+endpoint; SARIF emits failed policy findings with endpoint logical locations;
+OpenMetrics exports endpoint pass state, earliest verified-chain expiry, and
+handshake duration, including individual replica addresses. Every file writer
+uses the same temporary-file-and-rename behavior as JSON. Tests cover bounded
+workers, deterministic result ordering, cancellation propagation, XML
+escaping, SARIF failure selection, metrics labels and replica evidence, and
+CLI output and validation.
+
+**M0 to M16 and M18 are implemented; M17 remains planned.** The deferred
+project teaching review is recorded in [learning notes](learning-notes.md).

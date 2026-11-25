@@ -61,6 +61,44 @@ func TestReportJSONShape(t *testing.T) {
 	}
 }
 
+func TestReportIncludesSPIFFEEvidence(t *testing.T) {
+	const identity = "spiffe://prod.example.org/ns/payments/sa/checkout"
+	r := New("profile.yaml", time.Now(), []Result{{
+		Endpoint: "api", Decision: policy.Pass,
+		Observation: probe.Observation{TLS: &probe.TLSState{
+			Version:       "1.3",
+			VerifiedChain: []probe.Certificate{{URISANs: []string{identity}}},
+			SPIFFEIdentity: &probe.SPIFFEIdentity{
+				Mode: "spiffe_id", Expected: identity, MatchedURI: identity, Matched: true,
+			},
+		}},
+	}})
+	var buf bytes.Buffer
+	if err := r.Encode(&buf); err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		SchemaVersion int `json:"schema_version"`
+		Results       []struct {
+			Observation struct {
+				TLS struct {
+					SPIFFEIdentity probe.SPIFFEIdentity `json:"spiffe_identity"`
+					VerifiedChain  []probe.Certificate  `json:"verified_chain"`
+				} `json:"tls"`
+			} `json:"observation"`
+		} `json:"results"`
+	}
+	if err := json.Unmarshal(buf.Bytes(), &doc); err != nil {
+		t.Fatal(err)
+	}
+	tls := doc.Results[0].Observation.TLS
+	if doc.SchemaVersion != 7 || tls.SPIFFEIdentity.MatchedURI != identity ||
+		len(tls.VerifiedChain) != 1 || len(tls.VerifiedChain[0].URISANs) != 1 ||
+		tls.VerifiedChain[0].URISANs[0] != identity {
+		t.Fatalf("SPIFFE report evidence = %+v (schema %d)", tls, doc.SchemaVersion)
+	}
+}
+
 func TestWriteFileReplacesWithoutLeavingTemporaries(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "report.json")

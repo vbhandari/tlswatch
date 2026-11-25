@@ -6,10 +6,11 @@ Server authentication is distinct from application behavior and authorization.
 The first target is a native Windows, Linux, and macOS CLI with a reproducible
 Go-generated HTTPS lab, starting with TLS 1.3.
 
-**Current checkpoint: M12 (bounded local TLS posture audit).** The `labcerts`
-command generates a disposable three-tier lab PKI (root CA, intermediate CA,
-localhost server, and client-auth certificate) plus invalid-chain fixtures,
-and `labserver` serves that material on a loopback HTTPS port.
+**Current checkpoint: M18 (bounded concurrent checks and CI report formats).**
+The `labcerts` command generates a disposable three-tier lab PKI (root CA,
+intermediate CA, localhost server, client-auth certificate, and URI-only
+SPIFFE server/client SVIDs) plus invalid-chain fixtures, and `labserver` serves
+that material on a loopback HTTPS port.
 The `tlswatch` command strictly validates endpoint YAML profiles (M4), then
 observes each endpoint, applies its policy separately, and writes a versioned
 JSON report (M5). M6 exercises certificate renewal and CA rollover; M7 can
@@ -21,8 +22,16 @@ issuer drift. M11 records ALPN, named groups, session resumption, and phase
 timings; it adds ALPN, cipher-suite, forward-secrecy, and handshake-duration
 policy plus handshake drift. M12 adds `tlswatch audit` for a bounded TLS
 version, CBC cipher, SNI, and session-resumption audit of one explicit
-loopback target. It cannot audit DNS names or remote hosts. Remote API access
-and an always-on monitoring service remain outside the current roadmap.
+loopback target. It cannot audit DNS names or remote hosts. M13 adds validated
+OCSP staple and leaf revocation/transparency metadata, optional policy, and
+explicitly opted-in loopback-only OCSP/CRL lookups. M14 adds opt-in TLS checks
+for every resolved DNS address and bounded PostgreSQL, SMTP, and IMAP TLS
+upgrades. M15 adds offline certificate, private-key, and PKCS#10 CSR
+inspection plus report/history diffing. M16 adds exact SPIFFE ID or
+trust-domain verification, URI SAN evidence, DNS-verified SNI overrides, and
+mTLS SVID fixtures. M18 adds opt-in bounded concurrency and JUnit XML, SARIF,
+and OpenMetrics outputs. M17 post-quantum support and M19–M20 monitoring and
+remote API work remain on the roadmap.
 
 ## Setup
 
@@ -56,8 +65,9 @@ go vet ./...
 Generation refuses an existing `lab/generated/` directory, even if empty.
 Read the [lab guide](lab/README.md) for output, alternate directories,
 certificate properties, private-key permissions, and safe cleanup. The
-external dependencies are the strict YAML parser `go.yaml.in/yaml/v3` and the
-pure-Go SQLite driver `modernc.org/sqlite`, recorded in `go.mod` and `go.sum`.
+external dependencies include the strict YAML parser `go.yaml.in/yaml/v3`,
+the pure-Go SQLite driver `modernc.org/sqlite`, and the Go OCSP package
+`golang.org/x/crypto/ocsp`, recorded in `go.mod` and `go.sum`.
 
 ### Check endpoints
 
@@ -71,7 +81,7 @@ Then, in another terminal:
 
 ```text
 go run ./cmd/tlswatch validate -profiles examples/lab.yaml
-go run ./cmd/tlswatch check -profiles examples/lab.yaml -report report.json -db tlswatch.db
+go run ./cmd/tlswatch check -profiles examples/lab.yaml -report report.json -junit report.xml -sarif report.sarif -metrics metrics.txt -concurrency 4 -db tlswatch.db
 go run ./cmd/tlswatch audit -profiles examples/lab.yaml -report audit.json
 go run ./cmd/tlswatch watch -profiles examples/lab.yaml -runs 3 -interval 1m -db tlswatch.db
 go run ./cmd/tlswatch history -db tlswatch.db
@@ -94,10 +104,36 @@ completed run, and stops after the required finite run count. Its defaults
 and limits are documented in the [profile and report reference](docs/profiles.md).
 `serve-history` exposes the existing database read-only on `127.0.0.1:8080`;
 see the [history API contract](docs/history-api.md).
-`-report -` writes JSON to stdout and moves
-the human summary to stderr. Exit codes: `0` every endpoint passed, `1` an
-endpoint failed policy, `2` a usage, profile, material, database, or
-report-writing error. See the [profile and report reference](docs/profiles.md).
+Revocation lookups are passive by default; the
+[profile reference](docs/profiles.md#revocation-and-transparency-m13) explains
+the loopback-only opt-in and the limits of unverified SCT counts.
+`-report -` writes JSON to stdout and moves the human summary to stderr. Check
+and watch run sequentially by default; `-concurrency N` enables up to 32
+simultaneous endpoint probes while preserving profile order in reports.
+For `check`, `watch`, and `audit`, exit codes are `0` for all passing results,
+`1` for a policy failure, and `2` for usage or operational errors. `inspect`
+and `diff` use code `1` for invalid artifacts and regressions, respectively.
+See the [profile and report reference](docs/profiles.md).
+
+### Inspect artifacts and compare reports
+
+`inspect` makes no network connections. It accepts PEM or DER certificate
+bundles, supported private keys, and PKCS#10 requests. Use `-key` to compare a
+separate private key with the bundle's first certificate or the CSR; output
+contains public-key metadata and fingerprints only, never private-key bytes.
+Offline inspection checks certificate dates and chain links but does not
+establish trust in a configured root.
+
+```text
+go run ./cmd/tlswatch inspect -format json -key lab/generated/server-key.pem lab/generated/server-chain.pem
+go run ./cmd/tlswatch diff before.json after.json
+go run ./cmd/tlswatch diff -db tlswatch.db -from 1 -to 3
+```
+
+`diff` compares check reports or two SQLite run IDs, reporting pass/fail
+transitions, leaf-certificate rotations, and negotiated TLS changes. Exit code
+`1` indicates a failed inspection or a diff regression; `2` indicates invalid
+input, usage, or an operational error.
 
 ## Learn and review
 
@@ -107,7 +143,7 @@ Start with the [milestone guide](docs/README.md),
 review, runnable evidence once code exists, and teach-back questions before
 advancing.
 
-**M0 to M12 are implemented.** The next project step is the deferred end-of-project
+**M0 to M16 and M18 are implemented; M17 remains on the roadmap.** The deferred end-of-project
 teaching review in the [learning notes](docs/learning-notes.md).
 Integration tests create their certificates in temporary directories; they do
 not require the manual `lab/generated/` output. Never commit private lab keys
@@ -117,7 +153,8 @@ GitHub Actions checks formatting, build, vet, and Go tests on Windows,
 Linux, and macOS in [the CI workflow](.github/workflows/ci.yml). Each run
 uploads `go test -json` output and a lab-generated JSON report as workflow
 artifacts. A local check does not imply a remotely executed Actions run.
-Native Go test output and JSON come first; JUnit is deferred.
+Native Go test output and JSON remain primary; check reports can also be
+written as JUnit XML, SARIF, or OpenMetrics.
 
 ## License
 

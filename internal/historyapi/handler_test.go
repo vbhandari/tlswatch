@@ -72,6 +72,72 @@ func request(handler http.Handler, method, target, host string) *httptest.Respon
 	return recorder
 }
 
+func TestHistoryReturnsLifecycleEvidence(t *testing.T) {
+	handler, store := testHandler(t)
+	at := time.Now().UTC().Truncate(time.Second)
+	next := at.Add(time.Hour)
+	run := report.New("profile.yaml", at, []report.Result{{
+		Endpoint: "lifecycle", Decision: policy.Pass,
+		Observation: probe.Observation{Endpoint: "lifecycle", StartedAt: at,
+			TLS: &probe.TLSState{Version: "1.3", Lifecycle: &probe.Lifecycle{
+				MustStaple: true, SCTTimestamps: []time.Time{at},
+				Staple: probe.RevocationEvidence{Source: "staple", Presented: true, Valid: true, Status: "good", ThisUpdate: &at, NextUpdate: &next},
+			}}},
+	}})
+	if err := store.Record(&run); err != nil {
+		t.Fatal(err)
+	}
+	response := request(handler, http.MethodGet, pathHistory+"?endpoint=lifecycle", "127.0.0.1:8080")
+	if response.Code != http.StatusOK {
+		t.Fatalf("history status %d: %s", response.Code, response.Body)
+	}
+	var decoded historyResponse
+	if err := json.Unmarshal(response.Body.Bytes(), &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if len(decoded.Items) != 1 || decoded.Items[0].Observation.TLS.Lifecycle == nil ||
+		!decoded.Items[0].Observation.TLS.Lifecycle.MustStaple || decoded.Items[0].Observation.TLS.Lifecycle.Staple.Status != "good" ||
+		len(decoded.Items[0].Observation.TLS.Lifecycle.SCTTimestamps) != 1 {
+		t.Fatalf("lifecycle history = %+v", decoded.Items)
+	}
+}
+
+func TestHistoryReturnsReplicaObservationsAndDrift(t *testing.T) {
+	handler, store := testHandler(t)
+	at := time.Now().UTC().Truncate(time.Second)
+	run := report.New("profile.yaml", at, []report.Result{{
+		Endpoint: "replicas", Decision: policy.Fail,
+		Findings: []policy.Finding{{Rule: policy.RuleReplicaConsistency, Status: policy.Fail}},
+		Observation: probe.Observation{Endpoint: "replicas", Address: "replicas.example:443",
+			ServerName: "replicas.example", StartedAt: at,
+			ResolvedAddresses: []string{"127.0.0.1:443"},
+			Replicas: []probe.ReplicaObservation{{Address: "127.0.0.1:443", TLS: &probe.TLSState{
+				Version: "1.3", VerifiedChain: []probe.Certificate{{SHA256: "leaf"}},
+			}}},
+		},
+		Drift: &report.Drift{ComparedWith: at.Add(-time.Minute), Changes: []report.DriftChange{},
+			Replicas: []report.ReplicaDrift{{Address: "127.0.0.1:443", Changes: []report.DriftChange{
+				{Field: report.DriftLeafCertificate, Previous: "old", Current: "leaf"},
+			}}}},
+	}})
+	if err := store.Record(&run); err != nil {
+		t.Fatal(err)
+	}
+	response := request(handler, http.MethodGet, pathHistory+"?endpoint=replicas", "127.0.0.1:8080")
+	if response.Code != http.StatusOK {
+		t.Fatalf("history status %d: %s", response.Code, response.Body)
+	}
+	var decoded historyResponse
+	if err := json.Unmarshal(response.Body.Bytes(), &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if len(decoded.Items) != 1 || len(decoded.Items[0].Observation.Replicas) != 1 ||
+		decoded.Items[0].Observation.ResolvedAddresses[0] != "127.0.0.1:443" ||
+		decoded.Items[0].Drift == nil || len(decoded.Items[0].Drift.Replicas) != 1 {
+		t.Fatalf("replica history = %+v", decoded.Items)
+	}
+}
+
 func TestHistoryEndpointReturnsFilterableCursorPages(t *testing.T) {
 	handler, _ := testHandler(t)
 	filter := url.Values{

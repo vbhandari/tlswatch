@@ -11,11 +11,15 @@ and 256 endpoints.
 version: 1                       # required; only 1 is accepted
 endpoints:
   - name: lab-mtls               # required; lowercase, digits, . _ -; unique
-    address: "127.0.0.1:8443"    # required host:port that is dialed
+    address: "localhost:8443"    # required host:port that is dialed
     server_name: localhost       # required; name verified against the certificate
+    # resolve: all                # optional; check every DNS IP under one server_name
+    # starttls: smtp              # postgres, smtp, or imap; remove the http section
     timeout: 5s                  # optional Go duration string; default 10s, max 2m
     alpn: [h2, http/1.1]         # optional client offer, in preference order
     resume_sessions: false       # optional; enable reuse across watch cycles
+    revocation:
+      mode: passive              # passive (default), ocsp, or crl
     trust:                       # required
       ca_file: ../lab/generated/ca.pem   # explicit PEM roots; no system trust store
     client_certificate:          # optional mTLS credential; both fields required
@@ -31,6 +35,10 @@ endpoints:
       allowed_cipher_suites: [TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384]
       require_forward_secrecy: true
       max_handshake_duration: 500ms
+      require_ocsp_staple: true
+      min_ocsp_remaining_validity: 30m
+      forbid_revoked_status: true
+      min_sct_count: 2           # counts unverified embedded SCTs
       # Optional chain rules (M10); each is evaluated only when set.
       allowed_public_key_algorithms: [ECDSA]   # subset of RSA, ECDSA, Ed25519
       min_rsa_bits: 3072                       # 2048 to 16384
@@ -84,6 +92,107 @@ code `1`. An inconclusive required probe returns `2`; inspect the per-probe
 errors rather than treating missing evidence as a pass. The audit is a
 targeted lab check, not a complete TLS configuration scanner.
 
+## Revocation and transparency (M13)
+
+Every verified check records leaf OCSP responder and CRL distribution-point
+URLs, the TLS Feature `status_request` (Must-Staple) flag, and structurally
+parsed embedded SCT count and timestamps. Malformed extensions are reported
+as `metadata_error` or `sct_error`. The SCTs' log signatures, log identity,
+distinctness, inclusion, and trust are **not verified**; neither their
+presence nor `min_sct_count` proves Certificate Transparency compliance.
+SCTs delivered outside the leaf certificate are not counted.
+
+The stapled OCSP response is checked against the verified leaf and issuer,
+including signature, issuer hashes, responder identity and delegated signer
+authorization. A response is usable only with `this_update <= now <
+next_update`, a `produced_at` between `this_update` and now, and a recognized status. No clock
+skew is allowed and a missing `next_update` is unusable. `valid` means these
+checks passed at observation time; `status` may also be shown on an expired
+response, accompanied by `error`. `remaining_seconds` is rounded down at
+observation time. No response is not a good response. Must-Staple is reported
+but not automatically enforced: set `require_ocsp_staple` explicitly.
+
+`revocation.mode` defaults to `passive` and makes no additional connections.
+Opting into `ocsp` or `crl` makes one lookup using the first corresponding
+certificate URL. Only HTTP(S) URLs with literal loopback IP hosts are
+accepted; hostnames, remote IPs, userinfo, fragments, redirects, and proxies
+are rejected or disabled. HTTPS uses the verified endpoint chain's trust
+anchor and normal hostname/IP verification. The lookup shares the endpoint
+timeout and caps the response at 2 MiB. OCSP uses POST; CRLs must be signed
+by the verified issuer, fresh, and complete (delta, scoped, indirect and
+other unsupported CRL extensions are rejected). No alternate URL is tried.
+An active mode adds an `active_revocation` finding which fails if the lookup
+does not establish authenticated, current `good` status. This lookup discloses
+the checked certificate to the local responder. `audit` does not perform
+active revocation lookups, regardless of this setting.
+
+On resumed TLS sessions, the verified chain is cached; staple and active
+revocation evidence are unavailable rather than attributed to a fresh
+handshake. Disable `resume_sessions` when enforcing these rules. Lifecycle
+evidence is absent from pre-M13 history records.
+
+## DNS fan-out and STARTTLS (M14)
+
+`resolve: all` is opt-in. The address must contain a DNS hostname and port.
+TLS Watch resolves that hostname once, deduplicates and sorts the returned IPs,
+then dials each IP directly while continuing to verify the configured
+`server_name` and explicit CA roots. At most 32 addresses are accepted; if DNS
+fails, returns no addresses, or exceeds the bound, no partial fan-out is
+reported as success. The configured endpoint timeout covers DNS and the
+sequential probes for every IP. Each replica gets a fresh TLS session (session
+resumption is disabled for fan-out), and its own handshake, certificate,
+HTTP, timing and error evidence appears in `observation.replicas`.
+The top-level observation records the configured `resolve` and `starttls` modes.
+Configured policy is evaluated for every replica; any failure fails the
+endpoint. `replica_consistency` also fails when verified chain fingerprints or
+negotiated TLS parameters differ across replicas. When `-db` is enabled,
+per-IP certificate and TLS drift, plus replica additions/removals, are
+compared with the previous run and fail the finding if changed. Enabling
+fan-out for the first time therefore reports newly observed IPs as additions.
+
+`starttls` selects one cleartext upgrade: `postgres` sends the PostgreSQL
+8-byte `SSLRequest`, `smtp` requires a 220 greeting, performs EHLO and requires
+220 after STARTTLS, and `imap` requires a `* OK` greeting and tagged `a001 OK`
+response. Replies are size/line bounded and refusals or malformed replies are
+protocol failures before TLS. The TLS handshake then uses the same normal
+certificate verification and policy path. HTTP requests cannot be configured
+with STARTTLS adapters; use them to inspect the protocol's TLS handshake only.
+This release does not implement MySQL or LDAP STARTTLS.
+
+## SPIFFE workload identity (M16)
+
+Use exactly one of `spiffe_id` or `spiffe_trust_domain` as the peer-identity
+selector when the server certificate identifies a workload with a SPIFFE URI
+SAN. Unlike DNS mode, `server_name` is optional. The
+[SPIFFE lab profile](../examples/spiffe.yaml) checks an exact ID,
+uses the disposable CA explicitly, and presents a client SVID for mTLS. Its
+server SVID intentionally has no DNS or IP SAN.
+
+```yaml
+address: localhost:8443
+spiffe_id: spiffe://lab.test/ns/tlswatch/sa/server
+trust:
+  ca_file: ../lab/generated/ca.pem
+```
+
+`server_name` is optional in SPIFFE mode. If set, it is an SNI override and
+must match a DNS SAN as well as the configured SPIFFE identity; ordinary
+hostname verification is not relaxed. With no override, TLS Watch still
+verifies the certificate chain, validity, server-auth usage, and constraints
+against only `trust.ca_file`, then checks the URI SAN. Go's TLS client requires
+a DNS name for its built-in verifier, so URI-only profiles use
+`VerifyConnection` with an explicit `x509.Certificate.Verify` call; this
+preserves chain verification while allowing URI-based identity. A failed
+SPIFFE match stops before any HTTP request.
+
+The observation includes each certificate's `uri_sans` and
+`tls.spiffe_identity` (`mode`, `expected`, optional `matched_uri`, and
+`matched`). The `spiffe_identity` finding fails on mismatch; `http_status` is
+skipped when identity verification prevents the request. Configure
+`min_remaining_validity` to enforce a renewal window for short-lived SVIDs.
+Report schema 7 adds the URI SAN and identity evidence. Identity-mismatched
+observations do not replace verified TLS history baselines.
+
 ## Observation, policy, and reports (M5)
 
 `tlswatch check` runs three separate steps for each endpoint:
@@ -116,6 +225,13 @@ targeted lab check, not a complete TLS configuration scanner.
 | `min_rsa_bits` | `min_rsa_bits` set | a non-root RSA key is smaller (non-RSA keys are ignored) |
 | `sent_intermediates` | `require_sent_intermediates: true` | an intermediate came from the local `ca_file`, or this session resumed and transmission cannot be checked |
 | `spki_pin` | `pinned_spki_sha256` set | no verified-chain certificate's `spki_sha256` matches a pin |
+| `ocsp_staple` | `require_ocsp_staple: true` | no authenticated, current staple reports good |
+| `min_ocsp_remaining_validity` | configured | staple is unusable/not good or expires before the threshold |
+| `forbid_revoked_status` | `forbid_revoked_status: true` | any current evidence reports revoked, or no current evidence reports good |
+| `active_revocation` | `revocation.mode: ocsp` or `crl` | active lookup cannot establish current good status |
+| `min_sct_count` | positive count configured | fewer embedded SCTs than required, or SCT data is malformed |
+| `replica_consistency` | `resolve: all` | resolved replicas disagree on negotiated TLS parameters or verified certificate chain, or persisted history detects a per-IP change |
+| `spiffe_identity` | `spiffe_id` or `spiffe_trust_domain` configured | no verified URI SAN matches the configured identity |
 
 "Non-root" means the verified chain without its final trust anchor; a leaf
 that is itself the anchor is still checked. Roots are excluded because the
@@ -165,8 +281,10 @@ can appear as a `network` reset instead. The observation's
 explain either outcome. Without an `http` check, the rejection may not be
 observed at all.
 
-The JSON report has `schema_version: 4`. A compatibility-visible shape or
-meaning change increments it. Version 3 split name-constraint and
+The JSON report has `schema_version: 7`; version 5 added lifecycle evidence,
+version 6 per-IP replica evidence, and version 7 URI SAN and SPIFFE identity
+evidence.
+A compatibility-visible shape or meaning change increments it. Version 3 split name-constraint and
 path-length failures out of `certificate_invalid` and added certificate
 anatomy. Top-level fields: `tool`,
 `generated_at` (UTC), `profile`, `summary` (`endpoints`, `passed`, `failed`),
@@ -174,10 +292,31 @@ and `results`. Each result has `endpoint`, `decision`, `findings`, and
 `observation`. With history enabled, a result can also contain `drift`.
 Report files are written to a temporary file, then renamed.
 
+## Bounded concurrency and CI reports (M18)
+
+`check` and finite `watch` accept `-concurrency N`, from 1 to 32. The default
+is 1, preserving sequential behavior. Concurrent checks share the caller's
+context; result arrays retain profile order, and each completed cycle is
+recorded in one history transaction. DNS fan-out within an endpoint remains
+sequential and uses its existing endpoint timeout.
+
+`check` can write any combination of JSON (`-report FILE`), JUnit XML
+(`-junit FILE`), SARIF 2.1.0 (`-sarif FILE`), and OpenMetrics text
+(`-metrics FILE`). File outputs must be distinct and cannot replace the
+profile or SQLite database. Each may use `-` for stdout,
+but only one format at a time; the human summary moves to stderr when a report
+uses stdout. JUnit writes one testcase per endpoint and attaches failed policy
+findings. SARIF emits failed findings as errors with endpoint logical
+locations. OpenMetrics exports `tlswatch_endpoint_pass` for every endpoint,
+`tlswatch_cert_earliest_expiry_seconds` for verified chains, and
+`tlswatch_handshake_duration_ms` when timing evidence exists; replica metrics
+include their address label. All report files are written atomically through a
+temporary file and rename.
+
 Exit codes: `0` all endpoints passed, `1` at least one failed policy
 (including unreachable endpoints), `2` usage, profile, material, database, or
-report-writing errors. Checks run sequentially. Ctrl+C cancels the current
-check, and the remaining endpoints are recorded as `canceled`.
+report-writing errors. Ctrl+C cancels active probes; canceled endpoints remain
+in the ordered report.
 
 ## Rotation, local history, and drift (M6/M7)
 

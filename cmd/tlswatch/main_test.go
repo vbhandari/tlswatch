@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"encoding/xml"
 	"fmt"
 	"io"
 	"log"
@@ -19,10 +20,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/vbhandari/tlswatch/internal/artifact"
 	"github.com/vbhandari/tlswatch/internal/history"
 	"github.com/vbhandari/tlswatch/internal/policy"
 	"github.com/vbhandari/tlswatch/internal/probe"
 	"github.com/vbhandari/tlswatch/internal/report"
+	"github.com/vbhandari/tlswatch/internal/reportdiff"
 	"github.com/vbhandari/tlswatch/internal/testpki"
 )
 
@@ -141,6 +144,99 @@ func TestCheckAllPassAndStdoutReport(t *testing.T) {
 	}
 }
 
+func TestCheckWritesCIReportsInProfileOrder(t *testing.T) {
+	ca := testpki.NewCA(t, "CI reports CA")
+	dir := labDir(t, ca)
+	address := serve(t, ca.Localhost(time.Time{}), nil)
+	profilePath := writeProfile(t, dir,
+		endpointYAML("zeta", address, "")+
+			endpointYAML("middle", address, "    policy: {require_ocsp_staple: true}\n")+
+			endpointYAML("alpha", address, ""))
+	jsonPath := filepath.Join(dir, "check.json")
+	junitPath := filepath.Join(dir, "check.xml")
+	sarifPath := filepath.Join(dir, "check.sarif")
+	metricsPath := filepath.Join(dir, "check.metrics")
+	dbPath := filepath.Join(dir, "checks.db")
+
+	code, stdout, stderr := runCLI("check", "-profiles", profilePath, "-concurrency", "3",
+		"-report", jsonPath, "-junit", junitPath, "-sarif", sarifPath, "-metrics", metricsPath, "-db", dbPath)
+	if code != exitPolicy || stderr != "" ||
+		!strings.Contains(stdout, "3 endpoint(s): 2 passed, 1 failed") {
+		t.Fatalf("check exit=%d, stdout=%q, stderr=%q", code, stdout, stderr)
+	}
+	data, err := os.ReadFile(jsonPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var result report.Report
+	if err := json.Unmarshal(data, &result); err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Results) != 3 || result.Results[0].Endpoint != "zeta" ||
+		result.Results[1].Endpoint != "middle" || result.Results[2].Endpoint != "alpha" ||
+		result.Results[1].Decision != policy.Fail {
+		t.Fatalf("ordered check results = %+v", result.Results)
+	}
+	junit, err := os.ReadFile(junitPath)
+	if err != nil || !bytes.Contains(junit, []byte(`tests="3" failures="1"`)) {
+		t.Fatalf("JUnit report = %q, err = %v", junit, err)
+	}
+	sarif, err := os.ReadFile(sarifPath)
+	if err != nil || !json.Valid(sarif) || !bytes.Contains(sarif, []byte(`"ruleId": "ocsp_staple"`)) {
+		t.Fatalf("SARIF report = %q, err = %v", sarif, err)
+	}
+	metrics, err := os.ReadFile(metricsPath)
+	if err != nil || !bytes.Contains(metrics, []byte(`tlswatch_endpoint_pass{endpoint="middle"} 0`)) ||
+		!bytes.Contains(metrics, []byte("tlswatch_handshake_duration_ms")) || !bytes.Contains(metrics, []byte("# EOF")) {
+		t.Fatalf("OpenMetrics report = %q, err = %v", metrics, err)
+	}
+	store, err := history.OpenReadOnly(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries, queryErr := store.RunResults(1)
+	closeErr := store.Close()
+	if queryErr != nil || closeErr != nil || len(entries) != 3 {
+		t.Fatalf("concurrent history results = %d, query=%v close=%v", len(entries), queryErr, closeErr)
+	}
+}
+
+func TestCheckJUnitStdoutKeepsSummaryOnStderr(t *testing.T) {
+	ca := testpki.NewCA(t, "JUnit stdout CA")
+	dir := labDir(t, ca)
+	profilePath := writeProfile(t, dir, endpointYAML("ok", serve(t, ca.Localhost(time.Time{}), nil), ""))
+	code, stdout, stderr := runCLI("check", "-profiles", profilePath, "-junit", "-")
+	if code != exitPass || !strings.Contains(stderr, "PASS ok") {
+		t.Fatalf("check exit=%d, stdout=%q, stderr=%q", code, stdout, stderr)
+	}
+	var suite struct {
+		Name  string `xml:"name,attr"`
+		Tests int    `xml:"tests,attr"`
+	}
+	if err := xml.Unmarshal([]byte(stdout), &suite); err != nil || suite.Name != "tlswatch" || suite.Tests != 1 {
+		t.Fatalf("JUnit stdout = %q, suite=%+v, err=%v", stdout, suite, err)
+	}
+}
+
+func TestCheckRequiresConfiguredOCSPStaple(t *testing.T) {
+	ca := testpki.NewCA(t, "cli lifecycle CA")
+	dir := labDir(t, ca)
+	addr := serve(t, ca.Localhost(time.Time{}), nil)
+	path := writeProfile(t, dir, endpointYAML("lab", addr, "    policy: {require_ocsp_staple: true}\n"))
+	code, stdout, stderr := runCLI("check", "-profiles", path, "-report", "-")
+	if code != exitPolicy {
+		t.Fatalf("exit = %d, stdout = %s, stderr = %s", code, stdout, stderr)
+	}
+	var result report.Report
+	if err := json.Unmarshal([]byte(stdout), &result); err != nil {
+		t.Fatal(err)
+	}
+	if result.SchemaVersion != report.SchemaVersion || len(result.Results) != 1 || result.Results[0].Observation.TLS.Lifecycle == nil ||
+		result.Results[0].Observation.TLS.Lifecycle.Staple.Presented || !strings.Contains(stderr, "fail ocsp_staple") {
+		t.Fatalf("report = %+v, stderr = %s", result, stderr)
+	}
+}
+
 func TestAuditRejectsNonLoopbackTargetsBeforeConnecting(t *testing.T) {
 	ca := testpki.NewCA(t, "audit CLI CA")
 	dir := labDir(t, ca)
@@ -188,6 +284,145 @@ func TestAuditWritesPostureReport(t *testing.T) {
 	}
 	if !foundSNI {
 		t.Fatalf("audit report lacks strict-SNI failure: %+v", result.Findings)
+	}
+}
+
+func TestInspectCommandJSONChecksSeparateKeyWithoutExposingIt(t *testing.T) {
+	ca := testpki.NewCA(t, "inspect CLI CA")
+	leaf := ca.Localhost(time.Time{})
+	dir := t.TempDir()
+	certPath := testpki.WriteFile(t, dir, "bundle.pem", append(append([]byte(nil), leaf.ChainPEM...), ca.RootPEM...))
+	keyPath := testpki.WriteFile(t, dir, "private-key.pem", leaf.KeyPEM)
+
+	code, stdout, stderr := runCLI("inspect", "-format", "json", "-key", keyPath, certPath)
+	if code != exitPass || stderr != "" {
+		t.Fatalf("inspect exit=%d, stdout=%q, stderr=%q", code, stdout, stderr)
+	}
+	var result artifact.Document
+	if err := json.Unmarshal([]byte(stdout), &result); err != nil {
+		t.Fatalf("inspect output is not JSON: %v\n%s", err, stdout)
+	}
+	if result.SchemaVersion != artifact.SchemaVersion || !result.Valid || result.ChainOrdered == nil || !*result.ChainOrdered ||
+		result.KeyPairMatch == nil || !*result.KeyPairMatch ||
+		strings.Contains(stdout, "PRIVATE KEY") || strings.Contains(stdout, strings.TrimSpace(string(leaf.KeyPEM))) {
+		t.Fatalf("inspect result leaked or missed evidence: %s", stdout)
+	}
+
+	wrongKeyPath := testpki.WriteFile(t, dir, "wrong-key.pem", ca.Client("wrong").KeyPEM)
+	code, stdout, stderr = runCLI("inspect", "-key", wrongKeyPath, certPath)
+	if code != exitPolicy || !strings.Contains(stdout, "key pair match: no") || stderr != "" {
+		t.Fatalf("mismatched inspect exit=%d, stdout=%q, stderr=%q", code, stdout, stderr)
+	}
+}
+
+func TestDiffCommandComparesReportFiles(t *testing.T) {
+	dir := t.TempDir()
+	beforePath := filepath.Join(dir, "before.json")
+	afterPath := filepath.Join(dir, "after.json")
+	before := report.New("profile.yaml", time.Now(), []report.Result{{
+		Endpoint: "api", Decision: policy.Pass, Observation: probe.Observation{
+			Endpoint: "api", TLS: &probe.TLSState{Version: "1.3", VerifiedChain: []probe.Certificate{{SHA256: "leaf-a"}}},
+		},
+	}})
+	after := report.New("profile.yaml", time.Now(), []report.Result{{
+		Endpoint: "api", Decision: policy.Fail, Observation: probe.Observation{
+			Endpoint: "api", TLS: &probe.TLSState{Version: "1.2", VerifiedChain: []probe.Certificate{{SHA256: "leaf-b"}}},
+		},
+	}})
+	writeReportTestFile(t, beforePath, before)
+	writeReportTestFile(t, afterPath, after)
+
+	code, stdout, stderr := runCLI("diff", beforePath, afterPath)
+	if code != exitPolicy || stderr != "" ||
+		!strings.Contains(stdout, "REGRESSION api: pass -> fail") ||
+		!strings.Contains(stdout, "CERTIFICATE ROTATION api") ||
+		!strings.Contains(stdout, "TLS SHIFT api tls_version: 1.3 -> 1.2") {
+		t.Fatalf("diff exit=%d, stdout=%q, stderr=%q", code, stdout, stderr)
+	}
+	code, stdout, stderr = runCLI("diff", "-format", "json", beforePath, afterPath)
+	var result reportdiff.Document
+	if code != exitPolicy || stderr != "" || json.Unmarshal([]byte(stdout), &result) != nil ||
+		result.SchemaVersion != reportdiff.SchemaVersion ||
+		result.Regressions != 1 || result.Before != beforePath || result.After != afterPath {
+		t.Fatalf("JSON diff exit=%d, result=%+v, stdout=%q, stderr=%q", code, result, stdout, stderr)
+	}
+}
+
+func TestDiffCommandReportsRotationWithoutFailingGate(t *testing.T) {
+	dir := t.TempDir()
+	beforePath := filepath.Join(dir, "before.json")
+	afterPath := filepath.Join(dir, "after.json")
+	before := report.New("profile.yaml", time.Now(), []report.Result{{
+		Endpoint: "api", Decision: policy.Pass, Observation: probe.Observation{
+			Endpoint: "api", TLS: &probe.TLSState{Version: "1.3", VerifiedChain: []probe.Certificate{{SHA256: "leaf-a"}}},
+		},
+	}})
+	after := report.New("profile.yaml", time.Now(), []report.Result{{
+		Endpoint: "api", Decision: policy.Pass, Observation: probe.Observation{
+			Endpoint: "api", TLS: &probe.TLSState{Version: "1.3", VerifiedChain: []probe.Certificate{{SHA256: "leaf-b"}}},
+		},
+	}})
+	writeReportTestFile(t, beforePath, before)
+	writeReportTestFile(t, afterPath, after)
+	code, stdout, stderr := runCLI("diff", beforePath, afterPath)
+	if code != exitPass || stderr != "" || !strings.Contains(stdout, "CERTIFICATE ROTATION api") ||
+		!strings.Contains(stdout, "0 regression(s)") {
+		t.Fatalf("rotation diff exit=%d, stdout=%q, stderr=%q", code, stdout, stderr)
+	}
+}
+
+func TestDiffCommandComparesSQLiteRunsReadOnly(t *testing.T) {
+	dir := t.TempDir()
+	databasePath := filepath.Join(dir, "diff-history.db")
+	store, err := history.Open(databasePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Now().UTC()
+	before := report.New("profile.yaml", at, []report.Result{{
+		Endpoint: "api", Decision: policy.Pass, Observation: probe.Observation{
+			Endpoint: "api", Address: "127.0.0.1:443", ServerName: "localhost", StartedAt: at,
+			TLS: &probe.TLSState{Version: "1.3", VerifiedChain: []probe.Certificate{{SHA256: "leaf-a"}}},
+		},
+	}})
+	after := report.New("profile.yaml", at.Add(time.Minute), []report.Result{{
+		Endpoint: "api", Decision: policy.Fail, Observation: probe.Observation{
+			Endpoint: "api", Address: "127.0.0.1:443", ServerName: "localhost", StartedAt: at.Add(time.Minute),
+			TLS: &probe.TLSState{Version: "1.2", VerifiedChain: []probe.Certificate{{SHA256: "leaf-b"}}},
+		},
+	}})
+	if err := store.Record(&before); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Record(&after); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := store.History("api", 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	code, stdout, stderr := runCLI("diff", "-db", databasePath,
+		"-from", fmt.Sprint(entries[1].RunID), "-to", fmt.Sprint(entries[0].RunID))
+	if code != exitPolicy || stderr != "" || !strings.Contains(stdout, "REGRESSION api: pass -> fail") {
+		t.Fatalf("SQLite diff exit=%d, stdout=%q, stderr=%q", code, stdout, stderr)
+	}
+}
+
+func writeReportTestFile(t *testing.T, path string, value report.Report) {
+	t.Helper()
+	file, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := value.Encode(file); err != nil {
+		file.Close()
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -559,6 +794,12 @@ func TestUsageAndConfigurationErrors(t *testing.T) {
 		{"watch rejects excessive runs", []string{"watch", "-profiles", "profile.yaml", "-runs", "1001"}, "watch: -runs must be from 1"},
 		{"watch interval minimum", []string{"watch", "-profiles", "profile.yaml", "-runs", "1", "-interval", "500ms"}, "watch: -interval"},
 		{"watch interval maximum", []string{"watch", "-profiles", "profile.yaml", "-runs", "1", "-interval", "2h"}, "watch: -interval"},
+		{"watch concurrency minimum", []string{"watch", "-profiles", "profile.yaml", "-runs", "1", "-concurrency", "0"}, "watch: -concurrency"},
+		{"check concurrency maximum", []string{"check", "-profiles", "profile.yaml", "-concurrency", "33"}, "check: -concurrency"},
+		{"check duplicate report path", []string{"check", "-profiles", "profile.yaml", "-report", filepath.Join(dir, "same"), "-junit", filepath.Join(dir, ".", "same")}, "outputs must use different files"},
+		{"check report cannot overwrite profile", []string{"check", "-profiles", "profile.yaml", "-report", filepath.Join(".", "profile.yaml")}, "must not overwrite -profiles"},
+		{"check report cannot overwrite database", []string{"check", "-profiles", "profile.yaml", "-db", filepath.Join(dir, "history.db"), "-report", filepath.Join(dir, ".", "history.db")}, "must not overwrite -db"},
+		{"check multiple stdout reports", []string{"check", "-profiles", "profile.yaml", "-report", "-", "-sarif", "-"}, "at most one report format may write to stdout"},
 		{"positional argument", []string{"validate", "-profiles", unknownField, "extra"}, "unexpected arguments"},
 		{"strict profile", []string{"check", "-profiles", unknownField}, "field extra not found"},
 		{"missing trust material", []string{"check", "-profiles", missingCA}, "endpoint lab: read ca_file"},

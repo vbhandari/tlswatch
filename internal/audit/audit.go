@@ -347,6 +347,7 @@ func observeResumption(ctx context.Context, e profile.Endpoint) *ResumptionEvide
 	resumeEndpoint := e
 	resumeEndpoint.ResumeSessions = true
 	resumeEndpoint.ALPN = []string{"http/1.1"}
+	resumeEndpoint.Revocation.Mode = "passive"
 	target, err := probe.Prepare(resumeEndpoint)
 	if err != nil {
 		return &ResumptionEvidence{Status: StatusInconclusive, Description: "could not prepare the session probe", Error: err.Error()}

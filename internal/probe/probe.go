@@ -21,17 +21,22 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptrace"
+	"net/url"
 	"os"
+	"sort"
 	"sync"
 	"time"
 
+	"github.com/vbhandari/tlswatch/internal/probe/starttls"
 	"github.com/vbhandari/tlswatch/internal/profile"
+	"github.com/vbhandari/tlswatch/internal/spiffe"
 )
 
 // Stages at which an observation can fail.
 const (
 	StageConnect   = "connect"
 	StageHandshake = "handshake"
+	StageIdentity  = "identity"
 	StageHTTP      = "http"
 )
 
@@ -51,20 +56,43 @@ const (
 	KindPathLength         = "path_length_exceeded"
 	KindTLSAlert           = "tls_alert"
 	KindProtocol           = "protocol"
+	KindSPIFFEIdentity     = "spiffe_identity_mismatch"
 )
 
 // Observation is the evidence gathered from one endpoint check.
 type Observation struct {
-	Endpoint   string      `json:"endpoint"`
-	Address    string      `json:"address"`
-	ServerName string      `json:"server_name"`
-	StartedAt  time.Time   `json:"started_at"`
-	DurationMS int64       `json:"duration_ms"`
-	Timings    *Timings    `json:"timings,omitempty"`
-	TLS        *TLSState   `json:"tls,omitempty"`
-	HTTP       *HTTPResult `json:"http,omitempty"`
-	Error      *Failure    `json:"error,omitempty"`
+	Endpoint          string               `json:"endpoint"`
+	Address           string               `json:"address"`
+	ServerName        string               `json:"server_name"`
+	SPIFFEID          string               `json:"spiffe_id,omitempty"`
+	SPIFFETrustDomain string               `json:"spiffe_trust_domain,omitempty"`
+	Resolve           string               `json:"resolve,omitempty"`
+	StartTLS          string               `json:"starttls,omitempty"`
+	StartedAt         time.Time            `json:"started_at"`
+	DurationMS        int64                `json:"duration_ms"`
+	Timings           *Timings             `json:"timings,omitempty"`
+	TLS               *TLSState            `json:"tls,omitempty"`
+	HTTP              *HTTPResult          `json:"http,omitempty"`
+	Error             *Failure             `json:"error,omitempty"`
+	ResolvedAddresses []string             `json:"resolved_addresses,omitempty"`
+	Replicas          []ReplicaObservation `json:"replicas,omitempty"`
 }
+
+// ReplicaObservation contains the independent result for one resolved IP.
+type ReplicaObservation struct {
+	Address string      `json:"address"`
+	Timings *Timings    `json:"timings,omitempty"`
+	TLS     *TLSState   `json:"tls,omitempty"`
+	HTTP    *HTTPResult `json:"http,omitempty"`
+	Error   *Failure    `json:"error,omitempty"`
+}
+
+// Resolver resolves a DNS host to IP addresses for explicit all-address checks.
+type Resolver interface {
+	LookupIPAddr(context.Context, string) ([]net.IPAddr, error)
+}
+
+const MaxResolvedAddresses = 32
 
 // Timings records how long each attempted network phase took, in milliseconds.
 type Timings struct {
@@ -86,10 +114,20 @@ type TLSState struct {
 	// wire; on resumed sessions the verified chain comes from cached evidence.
 	PeerCertificatesCount int           `json:"peer_certificates_count"`
 	VerifiedChain         []Certificate `json:"verified_chain"`
+	Lifecycle             *Lifecycle    `json:"lifecycle,omitempty"`
 	// The server asked for a client certificate, and whether one was sent.
 	// Together they explain a later mTLS rejection even if its alert is lost.
-	ClientCertificateRequested bool `json:"client_certificate_requested"`
-	ClientCertificatePresented bool `json:"client_certificate_presented"`
+	ClientCertificateRequested bool            `json:"client_certificate_requested"`
+	ClientCertificatePresented bool            `json:"client_certificate_presented"`
+	SPIFFEIdentity             *SPIFFEIdentity `json:"spiffe_identity,omitempty"`
+}
+
+// SPIFFEIdentity records an identity check performed after normal chain verification.
+type SPIFFEIdentity struct {
+	Mode       string `json:"mode"`
+	Expected   string `json:"expected"`
+	MatchedURI string `json:"matched_uri,omitempty"`
+	Matched    bool   `json:"matched"`
 }
 
 // HTTPResult is present only when the configured request received a response.
@@ -117,6 +155,7 @@ type Certificate struct {
 	NotAfter     time.Time `json:"not_after"`
 	DNSNames     []string  `json:"dns_names,omitempty"`
 	IPAddresses  []string  `json:"ip_addresses,omitempty"`
+	URISANs      []string  `json:"uri_sans,omitempty"`
 	SHA256       string    `json:"sha256"`
 	// SPKISHA256 identifies the key pair: it survives a renewal that reuses
 	// the private key and changes when the key is rotated. Anatomy fields are
@@ -179,17 +218,36 @@ type Dialer interface {
 	DialContext(ctx context.Context, network, address string) (net.Conn, error)
 }
 
-// Run observes the target once, bounded by the profile timeout and ctx.
-func Run(ctx context.Context, t *Target, dialer Dialer) (obs Observation) {
+// Run observes the target, resolving every IP only when the profile requests it.
+func Run(ctx context.Context, t *Target, dialer Dialer) Observation {
+	return RunWithResolver(ctx, t, dialer, nil)
+}
+
+// RunWithResolver allows callers and tests to provide an explicit DNS resolver.
+func RunWithResolver(ctx context.Context, t *Target, dialer Dialer, resolver Resolver) Observation {
 	e := t.Endpoint
 	if dialer == nil {
 		dialer = &net.Dialer{}
 	}
 	ctx, cancel := context.WithTimeout(ctx, e.Timeout.Duration)
 	defer cancel()
+	if e.Resolve != "all" {
+		return runOne(ctx, t, dialer, e.Address)
+	}
+	if resolver == nil {
+		resolver = net.DefaultResolver
+	}
+	return runAll(ctx, t, dialer, resolver)
+}
 
+func runOne(ctx context.Context, t *Target, dialer Dialer, address string) (obs Observation) {
+	e := t.Endpoint
 	started := time.Now()
-	obs = Observation{Endpoint: e.Name, Address: e.Address, ServerName: e.ServerName, StartedAt: started.UTC()}
+	obs = Observation{
+		Endpoint: e.Name, Address: address, ServerName: e.ServerName,
+		SPIFFEID: e.SPIFFEID, SPIFFETrustDomain: e.SPIFFETrustDomain,
+		Resolve: e.Resolve, StartTLS: e.StartTLS, StartedAt: started.UTC(),
+	}
 	defer func() { obs.DurationMS = time.Since(started).Milliseconds() }()
 	fail := func(stage string, err error) Observation {
 		obs.Error = classify(ctx, stage, err)
@@ -197,12 +255,35 @@ func Run(ctx context.Context, t *Target, dialer Dialer) (obs Observation) {
 	}
 
 	obs.Timings = &Timings{}
-	raw, err := dial(ctx, dialer, e.Address, obs.Timings)
+	raw, err := dial(ctx, dialer, address, obs.Timings)
 	if err != nil {
 		return fail(StageConnect, err)
 	}
+	defer raw.Close()
+	if e.StartTLS != "" {
+		if err := starttls.Upgrade(ctx, raw, e.StartTLS); err != nil {
+			return fail(StageHandshake, err)
+		}
+	}
 	cfg := t.config.Clone()
 	var requested, presented bool
+	var spiffeIdentity *SPIFFEIdentity
+	var verifiedChains [][]*x509.Certificate
+	if e.SPIFFEID != "" || e.SPIFFETrustDomain != "" {
+		// URI-only SVIDs have no DNS name to put in tls.Config.ServerName.
+		// Keep SPIFFE profiles on explicit certificate verification here,
+		// applying the same chain, usage, time, and optional DNS checks.
+		cfg.InsecureSkipVerify = true
+		cfg.VerifyConnection = func(state tls.ConnectionState) error {
+			var err error
+			verifiedChains, err = verifySPIFFEPeer(state, cfg.RootCAs, e.ServerName)
+			if err != nil {
+				return err
+			}
+			spiffeIdentity = inspectSPIFFEIdentity(e, verifiedChains[0][0])
+			return nil
+		}
+	}
 	cfg.GetClientCertificate = func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
 		requested = true
 		if len(t.config.Certificates) == 0 {
@@ -221,6 +302,9 @@ func Run(ctx context.Context, t *Target, dialer Dialer) (obs Observation) {
 		return fail(StageHandshake, err)
 	}
 	state := conn.ConnectionState()
+	if len(verifiedChains) != 0 {
+		state.VerifiedChains = verifiedChains
+	}
 	obs.TLS = &TLSState{
 		ALPN:                       state.NegotiatedProtocol,
 		DidResume:                  &state.DidResume,
@@ -228,6 +312,7 @@ func Run(ctx context.Context, t *Target, dialer Dialer) (obs Observation) {
 		CipherSuite:                tls.CipherSuiteName(state.CipherSuite),
 		ClientCertificateRequested: requested,
 		ClientCertificatePresented: presented,
+		SPIFFEIdentity:             spiffeIdentity,
 	}
 	if state.CurveID != 0 {
 		obs.TLS.KeyExchangeGroup = state.CurveID.String()
@@ -237,6 +322,7 @@ func Run(ctx context.Context, t *Target, dialer Dialer) (obs Observation) {
 	}
 	if len(state.VerifiedChains) > 0 {
 		obs.TLS.VerifiedChain = summarize(state.VerifiedChains[0])
+		obs.TLS.Lifecycle = observeLifecycle(ctx, state, e.Revocation.Mode)
 		if !state.DidResume {
 			sent := make(map[string]bool, len(state.PeerCertificates))
 			for _, c := range state.PeerCertificates {
@@ -247,6 +333,13 @@ func Run(ctx context.Context, t *Target, dialer Dialer) (obs Observation) {
 				obs.TLS.VerifiedChain[i].SentByPeer = &wasSent
 			}
 		}
+	}
+	if spiffeIdentity != nil && !spiffeIdentity.Matched {
+		obs.Error = &Failure{
+			Stage: StageIdentity, Kind: KindSPIFFEIdentity,
+			Message: fmt.Sprintf("verified certificate has no URI SAN matching %s", spiffeIdentity.Expected),
+		}
+		return obs
 	}
 
 	if e.HTTP == nil {
@@ -261,6 +354,73 @@ func Run(ctx context.Context, t *Target, dialer Dialer) (obs Observation) {
 		return fail(StageHTTP, err)
 	}
 	obs.HTTP = &HTTPResult{Path: e.HTTP.Path, Status: status}
+	return obs
+}
+
+func runAll(ctx context.Context, t *Target, dialer Dialer, resolver Resolver) (obs Observation) {
+	e := t.Endpoint
+	started := time.Now()
+	obs = Observation{
+		Endpoint: e.Name, Address: e.Address, ServerName: e.ServerName,
+		SPIFFEID: e.SPIFFEID, SPIFFETrustDomain: e.SPIFFETrustDomain, Resolve: e.Resolve,
+		StartTLS: e.StartTLS, StartedAt: started.UTC(), Timings: &Timings{},
+	}
+	defer func() { obs.DurationMS = time.Since(started).Milliseconds() }()
+	fail := func(err error) Observation {
+		obs.Error = classify(ctx, StageConnect, err)
+		if ctx.Err() == nil && obs.Error.Kind == KindNetwork {
+			obs.Error.Kind = KindDNS
+		}
+		return obs
+	}
+	host, port, err := net.SplitHostPort(e.Address)
+	if err != nil {
+		return fail(fmt.Errorf("split resolve address: %w", err))
+	}
+	resolveStart := time.Now()
+	addresses, err := resolver.LookupIPAddr(ctx, host)
+	obs.Timings.DNSMS = elapsedMS(time.Since(resolveStart))
+	if err != nil {
+		return fail(fmt.Errorf("resolve %q: %w", host, err))
+	}
+	unique := make(map[string]bool)
+	for _, entry := range addresses {
+		ip := entry.IP
+		if ip == nil {
+			continue
+		}
+		if ipv4 := ip.To4(); ipv4 != nil {
+			ip = ipv4
+		}
+		ipHost := ip.String()
+		if entry.Zone != "" {
+			ipHost += "%" + entry.Zone
+		}
+		address := net.JoinHostPort(ipHost, port)
+		unique[address] = true
+	}
+	if len(unique) == 0 {
+		return fail(fmt.Errorf("resolve %q returned no IP addresses", host))
+	}
+	if len(unique) > MaxResolvedAddresses {
+		return fail(fmt.Errorf("resolve %q returned %d addresses; maximum is %d", host, len(unique), MaxResolvedAddresses))
+	}
+	obs.ResolvedAddresses = make([]string, 0, len(unique))
+	for address := range unique {
+		obs.ResolvedAddresses = append(obs.ResolvedAddresses, address)
+	}
+	sort.Strings(obs.ResolvedAddresses)
+	obs.Replicas = make([]ReplicaObservation, 0, len(obs.ResolvedAddresses))
+	target := *t
+	target.Endpoint.Resolve = ""
+	target.config = t.config.Clone()
+	target.config.ClientSessionCache = nil
+	for _, address := range obs.ResolvedAddresses {
+		replica := runOne(ctx, &target, dialer, address)
+		obs.Replicas = append(obs.Replicas, ReplicaObservation{
+			Address: address, Timings: replica.Timings, TLS: replica.TLS, HTTP: replica.HTTP, Error: replica.Error,
+		})
+	}
 	return obs
 }
 
@@ -334,8 +494,11 @@ func get(ctx context.Context, conn *tls.Conn, e profile.Endpoint) (int, time.Dur
 	defer stop()
 
 	host := e.ServerName
+	if host == "" {
+		host, _, _ = net.SplitHostPort(e.Address)
+	}
 	if _, port, _ := net.SplitHostPort(e.Address); port != "443" {
-		host = net.JoinHostPort(e.ServerName, port)
+		host = net.JoinHostPort(host, port)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+host+e.HTTP.Path, nil)
 	if err != nil {
@@ -418,6 +581,27 @@ func classify(ctx context.Context, stage string, err error) *Failure {
 	return f
 }
 
+func verifySPIFFEPeer(state tls.ConnectionState, roots *x509.CertPool, serverName string) ([][]*x509.Certificate, error) {
+	if len(state.PeerCertificates) == 0 {
+		return nil, errors.New("SPIFFE identity check requires a peer certificate")
+	}
+	intermediates := x509.NewCertPool()
+	for _, certificate := range state.PeerCertificates[1:] {
+		intermediates.AddCert(certificate)
+	}
+	chains, err := state.PeerCertificates[0].Verify(x509.VerifyOptions{
+		Roots: roots, Intermediates: intermediates, DNSName: serverName,
+		KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	})
+	if err != nil {
+		return nil, &tls.CertificateVerificationError{
+			UnverifiedCertificates: state.PeerCertificates,
+			Err:                    fmt.Errorf("verify server certificate chain: %w", err),
+		}
+	}
+	return chains, nil
+}
+
 func summarize(certs []*x509.Certificate) []Certificate {
 	out := make([]Certificate, 0, len(certs))
 	for _, c := range certs {
@@ -441,6 +625,7 @@ func summarize(certs []*x509.Certificate) []Certificate {
 			NotAfter:           c.NotAfter.UTC(),
 			DNSNames:           c.DNSNames,
 			IPAddresses:        ips,
+			URISANs:            uriSANStrings(c.URIs),
 			SHA256:             hex.EncodeToString(sum[:]),
 			SPKISHA256:         hex.EncodeToString(spki[:]),
 			PublicKeyAlgorithm: c.PublicKeyAlgorithm.String(),
@@ -456,6 +641,23 @@ func summarize(certs []*x509.Certificate) []Certificate {
 		})
 	}
 	return out
+}
+
+func uriSANStrings(uris []*url.URL) []string {
+	out := make([]string, 0, len(uris))
+	for _, uri := range uris {
+		out = append(out, uri.String())
+	}
+	return out
+}
+
+func inspectSPIFFEIdentity(e profile.Endpoint, certificate *x509.Certificate) *SPIFFEIdentity {
+	mode, expected := "spiffe_id", e.SPIFFEID
+	if expected == "" {
+		mode, expected = "spiffe_trust_domain", e.SPIFFETrustDomain
+	}
+	matchedURI, matched := spiffe.Match(uriSANStrings(certificate.URIs), e.SPIFFEID, e.SPIFFETrustDomain)
+	return &SPIFFEIdentity{Mode: mode, Expected: expected, MatchedURI: matchedURI, Matched: matched}
 }
 
 // publicKeyShape reports the key strength in bits and, for ECDSA, the curve.

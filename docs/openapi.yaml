@@ -198,12 +198,56 @@ components:
           type: string
         server_name:
           type: string
+        spiffe_id:
+          type: string
+          description: Exact SPIFFE ID required by the endpoint, when configured.
+        spiffe_trust_domain:
+          type: string
+          description: SPIFFE trust domain required by the endpoint, when configured.
+        resolve:
+          type: string
+          enum: [all]
+          description: Configured multi-IP DNS resolution mode.
+        starttls:
+          type: string
+          enum: [postgres, smtp, imap]
+          description: Cleartext protocol upgraded before TLS, when configured.
         started_at:
           type: string
           format: date-time
         duration_ms:
           type: integer
           format: int64
+        timings:
+          $ref: "#/components/schemas/Timings"
+        tls:
+          $ref: "#/components/schemas/TLSState"
+        http:
+          type: object
+          required: [path, status]
+          properties:
+            path:
+              type: string
+            status:
+              type: integer
+        error:
+          $ref: "#/components/schemas/Failure"
+        resolved_addresses:
+          type: array
+          description: Sorted, deduplicated IP endpoints contacted by resolve all.
+          items:
+            type: string
+        replicas:
+          type: array
+          description: Per-IP observations; present only when DNS fan-out is configured.
+          items:
+            $ref: "#/components/schemas/ReplicaObservation"
+    ReplicaObservation:
+      type: object
+      required: [address]
+      properties:
+        address:
+          type: string
         timings:
           $ref: "#/components/schemas/Timings"
         tls:
@@ -255,6 +299,10 @@ components:
         did_resume:
           type: boolean
           description: Whether this connection resumed a prior TLS session; absent from pre-M11 observations.
+        lifecycle:
+          $ref: "#/components/schemas/Lifecycle"
+        spiffe_identity:
+          $ref: "#/components/schemas/SPIFFEIdentity"
         peer_certificates_count:
           type: integer
           description: Certificates sent on this handshake; 0 on resumed sessions. Absent or 0 in pre-schema-3 rows.
@@ -266,6 +314,83 @@ components:
           type: boolean
         client_certificate_presented:
           type: boolean
+    SPIFFEIdentity:
+      type: object
+      required: [mode, expected, matched]
+      properties:
+        mode:
+          type: string
+          enum: [spiffe_id, spiffe_trust_domain]
+        expected:
+          type: string
+        matched_uri:
+          type: string
+        matched:
+          type: boolean
+    Lifecycle:
+      type: object
+      description: Leaf metadata and authenticated revocation evidence; absent in pre-M13 history.
+      required: [must_staple, sct_count, sct_timestamps, staple]
+      properties:
+        ocsp_servers:
+          type: array
+          items:
+            type: string
+        crl_distribution_points:
+          type: array
+          items:
+            type: string
+        must_staple:
+          type: boolean
+        metadata_error:
+          type: string
+        sct_count:
+          type: integer
+          minimum: 0
+          description: Number of structurally parsed embedded SCTs, not verified signatures or inclusion proofs.
+        sct_timestamps:
+          type: array
+          items:
+            type: string
+            format: date-time
+        sct_error:
+          type: string
+        staple:
+          $ref: "#/components/schemas/RevocationEvidence"
+        active:
+          $ref: "#/components/schemas/RevocationEvidence"
+    RevocationEvidence:
+      type: object
+      required: [source, presented, valid]
+      properties:
+        source:
+          type: string
+          enum: [staple, ocsp, crl]
+        presented:
+          type: boolean
+          description: Whether a response was received; unavailable on resumed handshakes.
+        valid:
+          type: boolean
+          description: Signature, identity, authorization and freshness checks succeeded at observation time.
+        status:
+          type: string
+          enum: [good, revoked, unknown]
+          description: May be present on a stale response; use valid before relying on it.
+        produced_at:
+          type: string
+          format: date-time
+        this_update:
+          type: string
+          format: date-time
+        next_update:
+          type: string
+          format: date-time
+        remaining_seconds:
+          type: integer
+          format: int64
+          description: Remaining validity at observation time, rounded down.
+        error:
+          type: string
     Failure:
       type: object
       required: [stage, kind, message]
@@ -306,6 +431,10 @@ components:
           items:
             type: string
         ip_addresses:
+          type: array
+          items:
+            type: string
+        uri_sans:
           type: array
           items:
             type: string
@@ -373,6 +502,28 @@ components:
                 type: string
               current:
                 type: string
+        replicas:
+          type: array
+          description: Per-IP changes across fan-out checks.
+          items:
+            type: object
+            required: [address, changes]
+            properties:
+              address:
+                type: string
+              changes:
+                type: array
+                items:
+                  type: object
+                  required: [field, previous, current]
+                  properties:
+                    field:
+                      type: string
+                      enum: [replica_added, replica_removed, tls_version, cipher_suite, alpn, key_exchange_group, leaf_certificate_sha256, leaf_spki_sha256, issuer_sha256]
+                    previous:
+                      type: string
+                    current:
+                      type: string
     Problem:
       type: object
       required: [type, title, status, detail]

@@ -15,7 +15,7 @@ All future work preserves TLS Watch's foundational invariants:
 
 - **Observation versus policy:** probes record objective evidence; policy evaluates constructed observations without opening connections.
 - **TLS authentication versus application authorization:** proving peer identity never implies application-layer permission.
-- **Explicit trust without silent fallbacks:** verification is never disabled (`InsecureSkipVerify` remains off), and trust anchors are always explicit in the profile.
+- **Explicit trust without silent fallbacks:** all server chains are verified against trust anchors explicitly configured in the profile. SPIFFE URI-only profiles use a custom verifier because Go requires a DNS name for its built-in TLS client verifier; this verifier still checks the chain, server-auth usage, validity, constraints, and any configured DNS override.
 - **Lab-first reproducibility:** every new failure mode or protocol feature is paired with deterministic, disposable local fixtures.
 
 ---
@@ -25,7 +25,7 @@ All future work preserves TLS Watch's foundational invariants:
 | Release | Theme | Milestones |
 | --- | --- | --- |
 | **v0.5** | Deep Handshake & Chain Anatomy | **M10:** Intermediate CAs, full X.509 key/extension anatomy, and `labserver`. **M11:** ALPN, key-exchange curves, cipher posture, and phase timings. **M12:** Multi-handshake posture auditing (downgrade, SNI, resumption). |
-| **v0.6** | Revocation, Transparency & Multi-Protocol | **M13:** OCSP stapling, CRL/AIA inspection, and Certificate Transparency (SCTs). **M14:** Multi-IP DNS fan-out and STARTTLS protocols (SMTP, Postgres, IMAP, LDAP). **M15:** Offline certificate/CSR inspection (`inspect`) and report diffing (`diff`). |
+| **v0.6** | Revocation, Transparency & Multi-Protocol | **M13:** OCSP stapling, CRL/AIA inspection, and Certificate Transparency (SCTs). **M14:** Multi-IP DNS fan-out and STARTTLS protocols (SMTP, Postgres, IMAP). **M15:** Offline certificate/CSR inspection (`inspect`) and report diffing (`diff`). |
 | **v0.7** | Workload Identity & Post-Quantum TLS | **M16:** SPIFFE / X.509-SVID URI SANs and mTLS trust-domain verification. **M17:** Post-quantum hybrid key exchange (`X25519MLKEM768`) and handshake size budgets. |
 | **v0.8** | CI/CD & Fleet Operations | **M18:** Bounded concurrent probing and JUnit XML / SARIF / OpenMetrics outputs. **M19:** Scheduled monitoring daemon, retention, and state-transition webhooks. |
 | **v1.0** | Authenticated Remote Service & Explorer | **M20:** mTLS-secured remote history API (`serve-remote`) and terminal/web timeline UI. |
@@ -113,25 +113,32 @@ A single `tlswatch check` handshake proves what a modern client negotiates *by p
 
 ### M13: OCSP stapling, CRL metadata, and Certificate Transparency (SCTs)
 
+**Status: implemented with a loopback-only active lookup boundary.** See
+[M13 evidence](README.md#m13-evidence) and the
+[profile reference](profiles.md#revocation-and-transparency-m13).
+
 #### Domain concept
 Expiration (`not_after`) only catches old certificates; it does not catch a certificate whose private key was leaked yesterday. Two ecosystems govern certificate lifecycle integrity:
 - **Revocation (OCSP & CRLs):** Certificate Authorities publish revocation status via **CRLs** (downloadable lists of revoked serials) and **OCSP** (per-certificate signed responses). Because querying a CA live during a browser connection hurts privacy and availability, servers use **OCSP Stapling**: the server periodically fetches a signed OCSP response from its CA and "staples" it directly into the TLS handshake. Some certificates include the X.509 **Must-Staple** (`status_request`) extension requiring a valid staple.
-- **Certificate Transparency (CT / SCTs):** Publicly trusted certificates contain **Signed Certificate Timestamps (SCTs)** proving the certificate was appended to public, append-only CT logs so domain owners can detect rogue CAs issuing unauthorized certificates.
+- **Certificate Transparency (CT / SCTs):** SCTs are signed promises by CT logs to incorporate a certificate or precertificate. This milestone only parses embedded SCTs; it does not verify signatures, promises, or inclusion.
 
 #### What to build
 - **Passive handshake inspection first (zero extra network connections):**
   - Inspect `tls.ConnectionState.OCSPResponse` in `internal/probe`: record whether an OCSP staple was presented, its status (`good`, `revoked`, `unknown`), `produced_at`, `this_update`, `next_update`, and remaining staple validity.
   - Extract X.509 AIA `ocsp_servers`, `crl_distribution_points`, Must-Staple extension presence, and embedded SCT count/timestamps from the leaf certificate.
 - **Optional active revocation check:**
-  - Opt-in profile setting (`revocation.mode: passive | ocsp | crl`) bounded by the endpoint timeout, never enabled implicitly.
+  - Opt-in profile setting (`revocation.mode: passive | ocsp | crl`) bounded by the endpoint timeout, never enabled implicitly. Active lookup uses only the first URL and requires a literal loopback host; redirects and proxies are disabled.
 - **Lab (`internal/testpki`):**
   - In-process OCSP response signer producing valid `good`, `revoked`, and expired staples attached to test `tls.Certificate.OCSPStaple` fixtures.
 - **Policy (`internal/policy`):**
-  - `require_ocsp_staple` (or automatic enforcement when Must-Staple is present on the cert), `min_ocsp_remaining_validity`, `forbid_revoked_status`, and `min_sct_count`.
+  - `require_ocsp_staple`, `min_ocsp_remaining_validity`, `forbid_revoked_status`, and `min_sct_count`. Must-Staple is recorded but not enforced automatically, and SCT count does not establish CT compliance.
 
 ---
 
 ### M14: Multi-IP DNS fan-out and STARTTLS protocol adapters
+
+**Status: implemented.** See [M14 evidence](README.md#m14-evidence) and the
+[profile reference](profiles.md#dns-fan-out-and-starttls-m14).
 
 #### Domain concept
 Two blind spots limit HTTP-only single-socket checkers in real infrastructure:
@@ -153,16 +160,21 @@ Two blind spots limit HTTP-only single-socket checkers in real infrastructure:
 
 ### M15: Offline artifact inspection (`tlswatch inspect`) and regression diffing (`tlswatch diff`)
 
+**Status: implemented.** See [M15 evidence](README.md#m15-evidence) and the
+[CLI guide](../README.md#inspect-artifacts-and-compare-reports).
+
 #### Domain concept
 Operators frequently debug certificate incidents *before* deploying files to a server, or inside CI pipelines reviewing certificate updates and change windows. Reusing TLS Watch's exact certificate-summary and comparison models offline bridges local file hygiene with live network probing.
 
-#### What to build
+#### Implemented behavior
 - **`tlswatch inspect`:**
-  - Offline CLI command accepting PEM/DER certificate bundles, private keys (verifying only public-key match without ever outputting key material), and PKCS#10 CSRs (Certificate Signing Requests).
-  - Validates chain ordering (is leaf first, followed by matching `AuthorityKeyId -> SubjectKeyId` intermediates?), key-pair match, SANs, EKUs, and remaining validity—emitting human summaries or versioned JSON.
+  - Accepts PEM/DER certificate bundles, supported private keys, and PKCS#10 CSRs. An optional `-key` reads a separate private-key file.
+  - Checks leaf-first ordering, issuer names and signatures, CA issuers, AKI/SKI matches when both identifiers are present, SANs, EKUs, certificate validity, CSR signatures, and certificate/request-to-key public-component matches.
+  - Emits human summaries or schema-versioned JSON; private-key bytes are never emitted. Inspection is offline and does not establish trust in a root.
 - **`tlswatch diff`:**
-  - Compares two JSON report files (`tlswatch diff before.json after.json`) or two `run_id` snapshots in SQLite (`tlswatch diff -db tlswatch.db -from 12 -to 15`).
-  - Highlights regressions (`pass -> fail`), recoveries (`fail -> pass`), certificate rotations, and TLS parameter shifts with dedicated exit codes for deployment gates.
+  - Compares check-report files (`tlswatch diff before.json after.json`) or SQLite snapshots (`tlswatch diff -db tlswatch.db -from 12 -to 15`); history access is read-only.
+  - Highlights pass-to-fail regressions, fail-to-pass recoveries, endpoint/replica changes, leaf-certificate rotations, and TLS version, cipher, ALPN, named-group, or resumption shifts.
+  - Exit code `0` means no regression, `1` means a regression (or an invalid inspected artifact), and `2` means invalid input or an operational error.
 
 ---
 
@@ -170,13 +182,15 @@ Operators frequently debug certificate incidents *before* deploying files to a s
 
 ### M16: Workload identity and SPIFFE / X.509-SVID introspection
 
+**Status: implemented.** See the [SPIFFE profile guide](profiles.md#spiffe-workload-identity-m16), [M16 evidence](README.md#m16-evidence), and [SPIFFE lab](../lab/README.md#m16-spiffe-workload-identity).
+
 #### Domain concept
 Modern cloud-native and zero-trust platforms (Istio, Envoy, Linkerd, SPIRE) authenticate services using **SPIFFE** (Secure Production Identity Framework for Everyone). Instead of relying on DNS hostnames or IP addresses—which are brittle in dynamic container schedulers—a SPIFFE X.509-SVID encodes a workload's cryptographic identity as a **URI SAN**, such as `spiffe://prod.example.internal/ns/payments/sa/checkout`, signed by a trust-domain bundle and rotated automatically every few hours. Standard hostname-centric TLS checkers reject valid X.509-SVIDs because they intentionally carry no DNS SAN!
 
 #### What to build
 - **Observation (`internal/probe`):**
   - Extract `uri_sans` (`c.URIs`) in `probe.Certificate`.
-  - Support custom root + peer verification hooks (`tls.Config.VerifyConnection`) when an endpoint profile declares `spiffe` identity verification instead of `server_name` DNS verification—still enforcing full cryptographic chain verification against `trust.ca_file` without disabling security.
+  - Support custom root + peer verification hooks (`tls.Config.VerifyConnection`) when an endpoint profile declares `spiffe` identity verification instead of `server_name` DNS verification—still enforcing full cryptographic chain verification against `trust.ca_file`.
 - **Profile & policy (`internal/profile`, `internal/policy`):**
   - Allow mutually clear identity modes: DNS/IP `server_name` (existing) or `spiffe_id` / `spiffe_trust_domain` (with optional SNI override).
   - Policy rules checking exact URI SANs or trust-domain prefixes, plus short-lived SVID rotation windows (e.g., `min_remaining_validity: 15m`).
@@ -204,9 +218,11 @@ To defend against "harvest now, decrypt later" adversaries, modern TLS stacks (i
 
 ### M18: Bounded concurrent probing and CI/CD native report formats
 
+**Status: implemented.** See the [M18 evidence](README.md#m18-evidence) and [profile/report reference](profiles.md#bounded-concurrency-and-ci-reports-m18).
+
 #### What to build
 - **Bounded concurrency (`cmd/tlswatch`, `internal/runner`):**
-  - Add `-concurrency N` (default sequential `1`, bounded up to e.g. `32`) using a context-aware worker pool so profiles with 100–256 endpoints finish in seconds while still producing deterministically ordered JSON reports and atomic SQLite run transactions.
+  - Add `-concurrency N` (default sequential `1`, maximum `32`) using a context-aware worker pool so profiles with 100–256 endpoints finish in seconds while still producing deterministically ordered JSON reports and atomic SQLite run transactions.
 - **Ecosystem report formats (`internal/report`):**
   - Complete the deferred **JUnit XML** output (`-junit FILE`) mentioned in earlier milestones so CI systems render per-endpoint findings natively in pull-request test tabs.
   - Add **SARIF** output (`-sarif FILE`) for GitHub Security / code-scanning integration and **OpenMetrics / Prometheus** text format (`tlswatch_endpoint_pass`, `tlswatch_cert_earliest_expiry_seconds`, `tlswatch_handshake_duration_ms`) for monitoring scrapers.

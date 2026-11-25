@@ -13,10 +13,12 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/vbhandari/tlswatch/internal/policy"
 	"github.com/vbhandari/tlswatch/internal/probe"
 	"github.com/vbhandari/tlswatch/internal/report"
 	_ "modernc.org/sqlite"
@@ -31,6 +33,7 @@ const (
 )
 
 var ErrInvalidCursor = errors.New("invalid history cursor")
+var ErrRunNotFound = errors.New("history run not found")
 
 // Store owns a SQLite connection pool configured for a local single-user CLI.
 type Store struct {
@@ -266,6 +269,11 @@ func (s *Store) Record(run *report.Report) error {
 				return fmt.Errorf("compare endpoint %s history: %w", result.Endpoint, err)
 			}
 		}
+		if len(result.Observation.Replicas) > 0 {
+			if err := compareReplicaPrevious(tx, result); err != nil {
+				return fmt.Errorf("compare endpoint %s replica history: %w", result.Endpoint, err)
+			}
+		}
 		encoded, err := json.Marshal(result)
 		if err != nil {
 			return fmt.Errorf("encode endpoint %s history: %w", result.Endpoint, err)
@@ -285,10 +293,152 @@ func (s *Store) Record(run *report.Report) error {
 			return fmt.Errorf("insert endpoint %s history: %w", result.Endpoint, err)
 		}
 	}
+	run.Summary = report.Summary{Endpoints: len(run.Results)}
+	for _, result := range run.Results {
+		if result.Decision == policy.Pass {
+			run.Summary.Passed++
+		} else {
+			run.Summary.Failed++
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit history run: %w", err)
 	}
 	return nil
+}
+
+func compareReplicaPrevious(tx *sql.Tx, result *report.Result) error {
+	var checkedAt, encoded string
+	err := tx.QueryRow(
+		`SELECT checked_at, result_json FROM endpoint_checks
+		 WHERE endpoint = ? AND address = ? AND server_name = ?
+		 ORDER BY id DESC LIMIT 1`,
+		result.Endpoint, result.Observation.Address, result.Observation.ServerName,
+	).Scan(&checkedAt, &encoded)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var previous report.Result
+	if err := json.Unmarshal([]byte(encoded), &previous); err != nil {
+		return fmt.Errorf("decode previous endpoint result: %w", err)
+	}
+	at, err := time.Parse(time.RFC3339Nano, checkedAt)
+	if err != nil {
+		return fmt.Errorf("parse previous timestamp: %w", err)
+	}
+	old := make(map[string]probe.ReplicaObservation, len(previous.Observation.Replicas))
+	for _, replica := range previous.Observation.Replicas {
+		if replica.TLS == nil || len(replica.TLS.VerifiedChain) == 0 {
+			continue
+		}
+		old[replica.Address] = replica
+	}
+	current := make(map[string]bool, len(result.Observation.Replicas))
+	drift := &report.Drift{ComparedWith: at, Changes: []report.DriftChange{}, Replicas: []report.ReplicaDrift{}}
+	for _, replica := range result.Observation.Replicas {
+		current[replica.Address] = true
+		prior, ok := old[replica.Address]
+		if !ok {
+			drift.Replicas = append(drift.Replicas, report.ReplicaDrift{
+				Address: replica.Address,
+				Changes: []report.DriftChange{{Field: report.DriftReplicaAdded, Current: replica.Address}},
+			})
+			continue
+		}
+		previousEvidence := verifiedReplicaEvidence(prior)
+		currentEvidence := verifiedReplicaEvidence(replica)
+		if previousEvidence.version == "" || previousEvidence.leaf == "" ||
+			currentEvidence.version == "" || currentEvidence.leaf == "" {
+			continue
+		}
+		changes := compareEvidence(previousEvidence, currentEvidence)
+		if len(changes) > 0 {
+			drift.Replicas = append(drift.Replicas, report.ReplicaDrift{Address: replica.Address, Changes: changes})
+		}
+	}
+	for address := range old {
+		if !current[address] {
+			drift.Replicas = append(drift.Replicas, report.ReplicaDrift{
+				Address: address,
+				Changes: []report.DriftChange{{Field: report.DriftReplicaRemoved, Previous: address}},
+			})
+		}
+	}
+	sort.Slice(drift.Replicas, func(i, j int) bool { return drift.Replicas[i].Address < drift.Replicas[j].Address })
+	result.Drift = drift
+	if len(drift.Replicas) > 0 {
+		message := fmt.Sprintf("%d replica address(es) changed since the previous check", len(drift.Replicas))
+		found := false
+		for i := range result.Findings {
+			if result.Findings[i].Rule == policy.RuleReplicaConsistency {
+				result.Findings[i].Status = policy.Fail
+				result.Findings[i].Message += "; " + message
+				found = true
+				break
+			}
+		}
+		if !found {
+			result.Findings = append(result.Findings, policy.Finding{
+				Rule: policy.RuleReplicaConsistency, Status: policy.Fail, Message: message,
+			})
+		}
+		result.Decision = policy.Fail
+	}
+	return nil
+}
+
+func verifiedReplicaEvidence(replica probe.ReplicaObservation) evidence {
+	if replica.TLS == nil || len(replica.TLS.VerifiedChain) == 0 ||
+		replica.TLS.SPIFFEIdentity != nil && !replica.TLS.SPIFFEIdentity.Matched {
+		return evidence{}
+	}
+	chain := replica.TLS.VerifiedChain
+	ev := evidence{
+		version: replica.TLS.Version, leaf: chain[0].SHA256, leafSPKI: chain[0].SPKISHA256,
+		cipherSuite: stringPointer(replica.TLS.CipherSuite), alpn: stringPointer(replica.TLS.ALPN),
+		keyExchangeGroup: stringPointer(replica.TLS.KeyExchangeGroup),
+	}
+	if len(chain) > 1 {
+		ev.issuer = chain[1].SHA256
+	}
+	return ev
+}
+
+func compareEvidence(previous, current evidence) []report.DriftChange {
+	var changes []report.DriftChange
+	for _, field := range []struct {
+		name              string
+		previous, current string
+		optional          bool
+	}{
+		{report.DriftTLSVersion, previous.version, current.version, false},
+		{report.DriftLeafCertificate, previous.leaf, current.leaf, false},
+		{report.DriftLeafSPKI, previous.leafSPKI, current.leafSPKI, true},
+		{report.DriftIssuer, previous.issuer, current.issuer, true},
+	} {
+		if field.optional && (field.previous == "" || field.current == "") {
+			continue
+		}
+		if field.previous != field.current {
+			changes = append(changes, report.DriftChange{Field: field.name, Previous: field.previous, Current: field.current})
+		}
+	}
+	for _, field := range []struct {
+		name              string
+		previous, current *string
+	}{
+		{report.DriftCipherSuite, previous.cipherSuite, current.cipherSuite},
+		{report.DriftALPN, previous.alpn, current.alpn},
+		{report.DriftKeyExchangeGroup, previous.keyExchangeGroup, current.keyExchangeGroup},
+	} {
+		if field.previous != nil && field.current != nil && *field.previous != *field.current {
+			changes = append(changes, report.DriftChange{Field: field.name, Previous: *field.previous, Current: *field.current})
+		}
+	}
+	return changes
 }
 
 func comparePrevious(tx *sql.Tx, result *report.Result, current evidence) error {
@@ -364,6 +514,52 @@ func (s *Store) History(endpoint string, limit int) ([]Entry, error) {
 		return nil, err
 	}
 	return page.Entries, nil
+}
+
+// RunResults returns every endpoint result for a stored run in endpoint order.
+func (s *Store) RunResults(runID int64) ([]Entry, error) {
+	if runID < 1 {
+		return nil, errors.New("history run ID must be positive")
+	}
+	var profile string
+	if err := s.db.QueryRow("SELECT profile FROM check_runs WHERE id = ?", runID).Scan(&profile); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, fmt.Errorf("%w: %d", ErrRunNotFound, runID)
+		}
+		return nil, fmt.Errorf("query history run %d: %w", runID, err)
+	}
+	rows, err := s.db.Query(
+		`SELECT id, checked_at, result_json FROM endpoint_checks
+		 WHERE run_id = ? ORDER BY endpoint ASC`, runID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("query history run %d results: %w", runID, err)
+	}
+	defer rows.Close()
+	entries := make([]Entry, 0)
+	for rows.Next() {
+		var entry Entry
+		var checkedAt, encoded string
+		if err := rows.Scan(&entry.CheckID, &checkedAt, &encoded); err != nil {
+			return nil, fmt.Errorf("read history run %d result: %w", runID, err)
+		}
+		entry.RunID = runID
+		entry.Profile = profile
+		if entry.CheckedAt, err = time.Parse(time.RFC3339Nano, checkedAt); err != nil {
+			return nil, fmt.Errorf("parse history run %d timestamp: %w", runID, err)
+		}
+		if err := json.Unmarshal([]byte(encoded), &entry.Result); err != nil {
+			return nil, fmt.Errorf("decode history run %d result: %w", runID, err)
+		}
+		entries = append(entries, entry)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read history run %d results: %w", runID, err)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, fmt.Errorf("close history run %d results: %w", runID, err)
+	}
+	return entries, nil
 }
 
 // HistoryPage returns the newest matching rows, using an opaque cursor for
@@ -494,7 +690,8 @@ type evidence struct {
 }
 
 func verifiedEvidence(obs probe.Observation) evidence {
-	if obs.TLS == nil || len(obs.TLS.VerifiedChain) == 0 {
+	if obs.TLS == nil || len(obs.TLS.VerifiedChain) == 0 ||
+		obs.TLS.SPIFFEIdentity != nil && !obs.TLS.SPIFFEIdentity.Matched {
 		return evidence{}
 	}
 	chain := obs.TLS.VerifiedChain

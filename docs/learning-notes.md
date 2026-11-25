@@ -62,8 +62,8 @@ They check matching private keys, constraints, fresh material, overwrite/error
 behavior, and the compiled CLI. This is offline certificate verification,
 **not a network handshake or TLS 1.3 result**. GitHub Actions configuration now
 checks formatting, build, vet, and tests on Windows/Linux/macOS; local evidence
-is distinct from a remotely executed Actions run. Go output and JSON come
-first, with JUnit still deferred.
+is distinct from a remotely executed Actions run. At this checkpoint, Go
+output and JSON came first; JUnit XML was added in M18.
 
 ### M1 teach-back
 
@@ -458,5 +458,172 @@ mistaken for a successful rejection.
 4. Why is an unclassified connection error inconclusive instead of a pass?
 5. Why does the audit need an HTTP response to observe TLS 1.3 resumption?
 
-**Review gate:** inspect the M12 evidence and tests before approving M13.
-The deferred end-of-project teaching review remains for a later checkpoint.
+## M13: revocation and transparency
+
+The verified leaf provides issuer URLs, Must-Staple, and embedded SCT metadata.
+An OCSP response is useful only after checking its signature, issuer and leaf
+identity, delegated responder authorization, and freshness. A signed but
+expired response is not a current good result. Active OCSP/CRL checks are
+opt-in, limited to literal loopback URLs, and bounded by the endpoint timeout.
+Must-Staple is not enforced automatically. Embedded SCTs are counted without
+verifying log signatures or inclusion.
+
+### M13 teach-back
+
+1. Why does a signed OCSP response still need issuer, serial, responder, and
+   freshness checks?
+2. Why does a missing or unknown revocation result not prove a certificate is
+   good?
+3. What privacy and availability trade-offs distinguish stapling from an
+   active lookup?
+4. Why do an SCT's presence and timestamp not prove CT inclusion?
+5. Why can't a resumed session establish that the current handshake supplied
+   a staple?
+
+**Review gate:** inspect the M13 evidence and tests before approving M14.
+
+## M14: DNS fan-out and STARTTLS
+
+`resolve: all` resolves once, then checks every unique IP serially under one
+timeout while still verifying the configured `server_name`. Each replica is
+independently evaluated, compared for consistent negotiated TLS and chain
+evidence, and retained in reports. When SQLite history is enabled, changes to
+an address's TLS/certificate evidence or to the replica set fail the
+consistency rule. Fan-out uses new sessions so one IP's tickets cannot mask
+another IP's live certificate.
+
+The PostgreSQL adapter sends the fixed SSLRequest and requires `S`. SMTP
+requires the greeting, EHLO response, and STARTTLS response. IMAP requires
+`* OK` and a matching tagged `a001 OK`. A refusal or malformed response stops
+before TLS; successful exchanges pass the same normal chain verification.
+
+### M14 teach-back
+
+1. Why preserve `server_name` while connecting directly to each resolved IP?
+2. Why should every IP share one overall timeout rather than receive a fresh
+   full timeout?
+3. What kinds of divergence are reported across replicas, and what baseline
+   does SQLite need to detect a change over time?
+4. How does a STARTTLS-stripping response differ from a failed certificate
+   verification?
+5. Why does each fan-out connection need a fresh TLS session?
+
+**Review gate:** inspect the M14 implementation and local listener tests
+before approving M15. The deferred end-of-project teaching review remains for
+a later checkpoint.
+
+## M15: offline artifact inspection and report diffing
+
+`tlswatch inspect` works only on local PEM/DER inputs. Certificate summaries
+include SANs, EKUs, public-key/SPKI fingerprints, and remaining validity. The
+bundle checks require a non-CA leaf first, followed by CA certificates whose
+issuer names and signatures link; AKI/SKI is compared when both IDs exist.
+These checks do not build a trust path to an explicit root, so
+`trust_verified` remains false. CSR signatures are checked independently.
+
+When a private key is supplied inline or through `-key`, TLS Watch marshals
+only the public component and compares that to the leaf or CSR public key.
+Reports contain algorithm, size, and an SPKI fingerprint, never key bytes.
+Encrypted keys are rejected instead of prompting or silently skipping
+verification.
+
+`tlswatch diff` compares check decisions and verified evidence, including
+replica IPs. It treats pass-to-fail as a regression and fail-to-pass as a
+recovery; certificate rotations and negotiated TLS changes are separately
+reported as changes, not automatically treated as regressions. SQLite
+snapshots are opened read-only. Exit code `1` gates a regression, while
+malformed files, bad run IDs, or I/O errors return `2`.
+
+### M15 teach-back
+
+1. What does a matching leaf signature chain establish, and why does offline
+   inspection still report `trust_verified: false`?
+2. Why does comparing a private key's public component avoid exposing the
+   private key while still detecting a key/certificate mismatch?
+3. If a certificate fingerprint changes but its SPKI fingerprint does not,
+   what likely happened? What if both fingerprints change?
+4. Why should a certificate rotation or TLS parameter shift be shown even
+   when it is not automatically classified as a regression?
+5. What ordering and cryptographic checks distinguish a valid leaf-first
+   bundle from an arbitrary collection of certificates?
+
+**Review gate:** inspect the artifact-inspection and report-diff tests, and
+answer these questions before advancing. The deferred end-of-project teaching
+review remains.
+
+## M16: SPIFFE workload identity and X.509-SVIDs
+
+The probe records URI SANs as certificate evidence, then checks either an
+exact SPIFFE ID or an exact trust-domain host after the certificate chain has
+been verified against the profile's explicit CA. URI-only certificates have
+no DNS name for Go's built-in TLS client verifier, so SPIFFE profiles use an
+explicit `x509.Certificate.Verify` in `VerifyConnection` with server-auth
+usage and the same configured roots. An optional SNI override remains subject
+to DNS SAN verification; an SNI name does not replace the required SPIFFE
+identity.
+
+An identity mismatch is distinct from a chain-validation failure: the
+observation retains its verified TLS chain and identity evidence, but stops
+before HTTP and fails the SPIFFE policy finding. Its HTTP finding is skipped,
+and history does not use it as the next verified baseline. The generated
+server SVID intentionally has a URI SAN without DNS/IP SANs; the client SVID
+has client-auth usage and is exercised through mTLS. Neither successful TLS
+authentication nor a matched workload identity authorizes an application
+operation.
+
+Report schema 7 includes certificate `uri_sans` and
+`tls.spiffe_identity`. Profile and probe tests cover exact identity and trust
+domain matches, suffix-lookalike rejection, URI-only chain validation, DNS
+SNI override checks, untrusted chains, and no HTTP request after mismatch.
+The lab generator and history tests verify SVID files and baseline behavior.
+
+### M16 teach-back
+
+1. Why does a URI SAN match not replace certificate-chain validation?
+2. Why does SPIFFE trust-domain matching compare the parsed trust-domain host
+   rather than use a raw string prefix?
+3. If `server_name` is supplied with a SPIFFE profile, what two identities
+   must the server certificate satisfy?
+4. Why is `http_status` skipped rather than passed when identity verification
+   stops the probe?
+5. Why must an identity-mismatched but chain-verified observation not become
+   the TLS drift baseline?
+6. What does presenting a client SVID prove, and why is application
+   authorization still a separate decision?
+
+**Review gate:** inspect the custom verifier path and focused mTLS tests, and
+answer these questions before approving M17. The deferred end-of-project
+teaching review remains.
+
+## M18: bounded concurrency and CI reports
+
+`check` and finite `watch` default to one endpoint worker; `-concurrency` can
+raise the bound to 32. The worker pool passes the check context to each probe
+and stores every completed result at its input index, so endpoint ordering is
+stable regardless of completion order. SQLite recording happens once after
+the ordered cycle results are collected, preserving the existing atomic
+per-run transaction.
+
+JUnit XML represents each endpoint as one testcase and failed policy findings
+as testcase failures. SARIF 2.1.0 emits failed policy findings and associates
+them with endpoint logical locations. OpenMetrics exports endpoint pass state,
+earliest verified certificate expiry, and handshake durations, with separate
+address labels for DNS replicas. The additional writers use the same
+temporary-file-and-rename strategy as JSON. None changes the versioned JSON
+report schema.
+
+### M18 teach-back
+
+1. Why should a worker pool be bounded instead of launching one goroutine per
+   endpoint?
+2. How can concurrent completion still produce deterministic report and
+   history ordering?
+3. Why is the parent context passed to each worker's probe?
+4. What information does each new report format preserve, and which details
+   are intentionally specific to its consumer?
+5. Why does one SQLite transaction per completed check cycle matter when
+   probes run concurrently?
+6. Why do the new report formats not require a JSON schema-version increment?
+
+**Review gate:** inspect concurrency and serializer tests before approving
+M19. M17 remains planned; the deferred end-of-project teaching review remains.

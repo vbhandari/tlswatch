@@ -3,6 +3,7 @@ package audit
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"net"
@@ -10,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -207,6 +209,28 @@ func TestRunObservesTLS13ResumptionWhenHTTPIsConfigured(t *testing.T) {
 	if result.Resumption == nil || result.Resumption.Status != StatusObserved ||
 		result.Resumption.DidResume == nil || !*result.Resumption.DidResume {
 		t.Fatalf("resumption = %+v; report %+v", result.Resumption, result)
+	}
+}
+
+func TestResumptionAuditDoesNotFetchRevocationURLs(t *testing.T) {
+	var requests atomic.Int32
+	responder := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer responder.Close()
+	ca := testpki.NewCA(t, "audit revocation CA")
+	leaf := ca.Issue(testpki.Options{
+		DNSNames: []string{"localhost"}, Usage: x509.ExtKeyUsageServerAuth,
+		OCSPServers: []string{responder.URL},
+	})
+	address := startServer(t, ca, func(config *tls.Config) { config.Certificates = []tls.Certificate{leaf.TLS} })
+	endpoint := testEndpoint(t, ca, address)
+	endpoint.HTTP = &profile.HTTP{Path: "/", ExpectStatus: http.StatusNoContent}
+	endpoint.Revocation.Mode = "ocsp"
+	result := observeResumption(context.Background(), endpoint)
+	if result.Status != StatusObserved || requests.Load() != 0 {
+		t.Fatalf("resumption = %+v, revocation requests = %d", result, requests.Load())
 	}
 }
 

@@ -1,4 +1,4 @@
-# Disposable certificate lab (M1 through M12)
+# Disposable certificate lab (M1 through M16 and M18)
 
 M1 implements **certificate generation only**, using Go's standard library.
 M2a adds a test-only HTTPS server and verified request using the generated
@@ -12,7 +12,8 @@ M11 adds handshake negotiation and timing evidence, policy, and history drift;
 M12 adds a bounded active audit restricted to a literal loopback IP;
 the lab's `ca.pem`, `client-chain.pem`, and `client-key.pem` are referenced by
 [`examples/lab.yaml`](../examples/lab.yaml). See the M2a through M12 sections
-below.
+below. M16 adds URI-only SPIFFE SVIDs and an mTLS profile example.
+M18 adds concurrent checking and CI report exporters.
 
 ## Generate
 
@@ -37,10 +38,17 @@ creates a **new** `lab/generated/` directory containing:
 | `client.pem` | Client leaf only, for client authentication. |
 | `client-chain.pem` | Client leaf followed by the intermediate; what an mTLS client should send. |
 | `client-key.pem` | Matching client private key; keep private. |
+| `spiffe-server.pem` | URI-only SPIFFE server SVID (no DNS or IP SAN). |
+| `spiffe-server-chain.pem` | SPIFFE server SVID followed by the intermediate. |
+| `spiffe-server-key.pem` | Matching SPIFFE server private key; keep private. |
+| `spiffe-client.pem` | Client-auth SVID with a SPIFFE URI SAN. |
+| `spiffe-client-chain.pem` | SPIFFE client SVID followed by the intermediate. |
+| `spiffe-client-key.pem` | Matching SPIFFE client private key; keep private. |
 | `fixtures/` | Deliberately invalid chains that verifiers must reject (see M10). |
 
 Expected success output begins with `Created disposable root CA, intermediate
-CA, localhost server, client, and invalid-chain fixture certificates in` and
+CA, localhost server, client, SPIFFE SVIDs, and invalid-chain fixture
+certificates in` and
 includes a reminder not to install the CA into
 OS trust or commit keys. A repeat invocation fails with `existing paths are
 refused`, exits nonzero, and leaves existing files unchanged. Even an empty
@@ -110,8 +118,9 @@ tests on Windows, Linux, and macOS with the latest Go 1.27 patch. Actions are
 pinned to reviewed official commit revisions, repository access is read-only,
 checkout credentials are not persisted, and dependency caching is disabled
 because there is no `go.sum`. No private keys or other artifacts are uploaded.
-Native Go output and JSON are the first reporting formats; JUnit remains
-deferred. Local checks do not imply that a remote Actions run has executed.
+Native Go output and JSON remain primary; check reports also support JUnit,
+SARIF, and OpenMetrics. Local checks do not imply that a remote Actions run
+has executed.
 
 ## Private keys and cleanup
 
@@ -385,3 +394,113 @@ Audit report `schema_version: 1` is separate from the check-report and history
 schemas. Each posture rule reports `pass`, `fail`, or `inconclusive`; an
 inconclusive network or verification error is not treated as rejection. Session
 resumption is reported as observed evidence, not a policy requirement.
+
+## M13: local revocation and transparency evidence
+
+Run the M13 lab evidence without a live CA or public network:
+
+```text
+go test -count=1 -v ./internal/probe -run 'TestStapleEvidence|TestLeafLifecycleMetadata|TestActiveRevocation|TestCRLVerificationAndScope'
+go test -count=1 -v ./internal/policy -run TestLifecyclePolicy
+```
+
+The tests create disposable leaf certificates, signed OCSP staples, and a
+loopback responder for OCSP and CRLs. The ordinary lab server has no staple
+by default. A `check` against it therefore reports no staple; requiring one
+will fail. Use `revocation.mode: ocsp` or `crl` only with a certificate whose
+first matching URL points to a literal loopback IP. See the
+[profile reference](../docs/profiles.md#revocation-and-transparency-m13) for
+validation, limits, and the difference between embedded SCT metadata and
+verified transparency.
+
+## M14: DNS fan-out and STARTTLS adapters
+
+The automated lab tests use fake DNS answers for two local loopback listeners
+and in-process SMTP, IMAP, and PostgreSQL listeners. They verify the original
+`server_name` on each IP, retain a certificate result per replica, detect
+replica mismatch and per-IP history drift, complete TLS handshakes after each
+protocol upgrade, and fail a server that rejects SMTP STARTTLS.
+
+```text
+go test -count=1 -v ./internal/probe -run 'TestRunFansOut|TestRunReplicaFanout|TestRunAllResolution|TestRunStartTLS|TestRunDetectsSMTP'
+go test -count=1 -v ./internal/probe/starttls
+go test -count=1 -v ./internal/history -run TestRecordReportsPerReplicaDrift
+```
+
+In a profile, set `resolve: all` to fan out a DNS endpoint or choose
+`starttls: postgres`, `starttls: smtp`, or `starttls: imap`. Do not combine
+`starttls` with an HTTP request; the adapters observe the TLS handshake only.
+Fan-out is sequential and shares the normal endpoint timeout; its maximum DNS
+answer is 32 addresses. See the [M14 profile reference](../docs/profiles.md#dns-fan-out-and-starttls-m14).
+
+## M15: offline artifact inspection and report diffing
+
+Inspect the generated chain and matching key without connecting to a server:
+
+```text
+go run ./cmd/tlswatch inspect -key lab/generated/server-key.pem lab/generated/server-chain.pem
+go run ./cmd/tlswatch inspect -format json lab/generated/server.pem
+```
+
+Inspection reports certificate validity and leaf-first issuer links, but does
+not verify trust against the generated CA. Key output is restricted to public
+metadata and an SPKI fingerprint. Compare two check reports with
+`tlswatch diff before.json after.json`, or compare stored checks using
+`tlswatch diff -db tlswatch.db -from RUN_ID -to RUN_ID`. The diff returns exit
+code `1` for regressions and reports rotations and TLS parameter shifts
+separately.
+
+## M16: SPIFFE workload identity
+
+After generating fresh lab material, start the server with its URI-only SVID
+and require a client SVID signed by the disposable CA:
+
+```text
+go run ./cmd/labserver -cert lab/generated/spiffe-server-chain.pem -key lab/generated/spiffe-server-key.pem -client-ca lab/generated/ca.pem
+```
+
+In another terminal, validate and run the checked-in profile:
+
+```text
+go run ./cmd/tlswatch validate -profiles examples/spiffe.yaml
+go run ./cmd/tlswatch check -profiles examples/spiffe.yaml
+```
+
+The profile sets `spiffe_id` and omits `server_name`; the custom verifier still
+checks the certificate chain against `ca.pem`, validity, server-auth usage,
+and constraints, then matches the URI SAN before making the HTTP request.
+`min_remaining_validity: 15m` demonstrates an SVID renewal window. The client
+certificate uses the generated client SVID chain/key. To test an SNI override,
+use a certificate containing both the SPIFFE URI SAN and the matching DNS SAN,
+then configure `spiffe_trust_domain` plus that DNS `server_name`. The generated
+URI-only SVID deliberately cannot satisfy the optional DNS check.
+
+Focused automated coverage:
+
+```text
+go test -count=1 -v ./internal/spiffe ./internal/profile ./internal/probe ./internal/policy ./internal/history ./cmd/labcerts
+```
+
+The tests also prove that an identity mismatch sends no HTTP request, an
+untrusted URI-bearing certificate is rejected, and an identity failure does
+not replace the verified history baseline.
+
+## M18: concurrent checks and CI reports
+
+The CLI remains sequential by default. To run up to four endpoints at once
+while writing all report formats:
+
+```text
+go run ./cmd/tlswatch check -profiles examples/lab.yaml -concurrency 4 -report report.json -junit report.xml -sarif report.sarif -metrics metrics.txt
+```
+
+The result ordering remains the same as the profile ordering, even when
+endpoints finish at different times. Concurrency is limited to 32; finite
+`watch` uses the same worker pool for each cycle. JUnit has one test case per
+endpoint, SARIF reports failed policy findings, and OpenMetrics includes
+endpoint status plus available verified-chain expiry and handshake timing
+evidence. Each output file is written atomically. Focused tests run with:
+
+```text
+go test -count=1 -v ./internal/runner ./internal/report ./cmd/tlswatch
+```

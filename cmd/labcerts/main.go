@@ -13,6 +13,7 @@ import (
 	"io"
 	"math/big"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"time"
@@ -44,7 +45,7 @@ func run(args []string, stdout, stderr io.Writer) error {
 	if err := generate(*out, time.Now()); err != nil {
 		return err
 	}
-	_, err := fmt.Fprintf(stdout, "Created disposable root CA, intermediate CA, localhost server, client, and invalid-chain fixture certificates in %s\nDo not install this CA into OS trust or commit private keys.\n", *out)
+	_, err := fmt.Fprintf(stdout, "Created disposable root CA, intermediate CA, localhost server, client, SPIFFE SVIDs, and invalid-chain fixture certificates in %s\nDo not install this CA into OS trust or commit private keys.\n", *out)
 	return err
 }
 
@@ -108,6 +109,18 @@ func issue(tmpl *x509.Certificate, parent *material) (*material, error) {
 	return &material{cert: cert, der: der, key: key}, nil
 }
 
+func spiffeURIs(values ...string) ([]*url.URL, error) {
+	uris := make([]*url.URL, 0, len(values))
+	for _, value := range values {
+		uri, err := url.Parse(value)
+		if err != nil {
+			return nil, fmt.Errorf("parse SPIFFE URI %q: %w", value, err)
+		}
+		uris = append(uris, uri)
+	}
+	return uris, nil
+}
+
 func caTemplate(name string, now time.Time, maxPathLen int) *x509.Certificate {
 	return &x509.Certificate{
 		Subject:               pkix.Name{CommonName: name},
@@ -155,6 +168,26 @@ func writeCertificates(out string, now time.Time) error {
 	if err != nil {
 		return err
 	}
+	serverSVIDTemplate := leafTemplate("TLS Watch SPIFFE server SVID", now, x509.ExtKeyUsageServerAuth)
+	serverSVIDTemplate.DNSNames = nil
+	serverSVIDTemplate.IPAddresses = nil
+	serverSVIDTemplate.URIs, err = spiffeURIs("spiffe://lab.test/ns/tlswatch/sa/server")
+	if err != nil {
+		return err
+	}
+	serverSVID, err := issue(serverSVIDTemplate, intermediate)
+	if err != nil {
+		return err
+	}
+	clientSVIDTemplate := leafTemplate("TLS Watch SPIFFE client SVID", now, x509.ExtKeyUsageClientAuth)
+	clientSVIDTemplate.URIs, err = spiffeURIs("spiffe://lab.test/ns/tlswatch/sa/client")
+	if err != nil {
+		return err
+	}
+	clientSVID, err := issue(clientSVIDTemplate, intermediate)
+	if err != nil {
+		return err
+	}
 
 	// The intermediate has pathLen 0, so a CA below it makes the chain invalid.
 	subCA, err := issue(caTemplate("TLS Watch pathLen-violating sub-CA", now, 0), intermediate)
@@ -187,6 +220,10 @@ func writeCertificates(out string, now time.Time) error {
 		{"server-chain.pem", []*material{server, intermediate}},
 		{"client.pem", []*material{client}},
 		{"client-chain.pem", []*material{client, intermediate}},
+		{"spiffe-server.pem", []*material{serverSVID}},
+		{"spiffe-server-chain.pem", []*material{serverSVID, intermediate}},
+		{"spiffe-client.pem", []*material{clientSVID}},
+		{"spiffe-client-chain.pem", []*material{clientSVID, intermediate}},
 		{filepath.Join(fixturesDir, "pathlen-chain.pem"), []*material{pathLenLeaf, subCA, intermediate}},
 		{filepath.Join(fixturesDir, "name-constrained-chain.pem"), []*material{constrainedLeaf, constrained}},
 	}
@@ -198,6 +235,8 @@ func writeCertificates(out string, now time.Time) error {
 		{"intermediate-key.pem", intermediate.key},
 		{"server-key.pem", server.key},
 		{"client-key.pem", client.key},
+		{"spiffe-server-key.pem", serverSVID.key},
+		{"spiffe-client-key.pem", clientSVID.key},
 		{filepath.Join(fixturesDir, "pathlen-key.pem"), pathLenLeaf.key},
 		{filepath.Join(fixturesDir, "name-constrained-key.pem"), constrainedLeaf.key},
 	}

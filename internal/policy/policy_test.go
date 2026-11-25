@@ -41,6 +41,148 @@ func statuses(r Result) map[string]Status {
 	return m
 }
 
+func TestLifecyclePolicy(t *testing.T) {
+	before, after := now.Add(-time.Hour), now.Add(time.Hour)
+	good := probe.RevocationEvidence{Valid: true, Status: "good", ThisUpdate: &before, NextUpdate: &after}
+	tests := []struct {
+		name   string
+		change func(*profile.Endpoint, *probe.Observation)
+		rule   string
+		want   Status
+	}{
+		{"staple good", func(e *profile.Endpoint, o *probe.Observation) { e.Policy.RequireOCSPStaple = true }, RuleOCSPStaple, Pass},
+		{"missing staple", func(e *profile.Endpoint, o *probe.Observation) {
+			e.Policy.RequireOCSPStaple = true
+			o.TLS.Lifecycle.Staple.Valid = false
+		}, RuleOCSPStaple, Fail},
+		{"expired at evaluation", func(e *profile.Endpoint, o *probe.Observation) {
+			e.Policy.RequireOCSPStaple = true
+			o.TLS.Lifecycle.Staple.NextUpdate = &before
+		}, RuleOCSPStaple, Fail},
+		{"validity exact threshold", func(e *profile.Endpoint, o *probe.Observation) {
+			e.Policy.MinOCSPRemainingValidity = profile.NewDuration(time.Hour)
+		}, RuleOCSPRemainingValidity, Pass},
+		{"validity over threshold", func(e *profile.Endpoint, o *probe.Observation) {
+			e.Policy.MinOCSPRemainingValidity = profile.NewDuration(time.Hour + time.Nanosecond)
+		}, RuleOCSPRemainingValidity, Fail},
+		{"active unavailable", func(e *profile.Endpoint, o *probe.Observation) { e.Revocation.Mode = "ocsp" }, RuleActiveRevocation, Fail},
+		{"active good", func(e *profile.Endpoint, o *probe.Observation) {
+			e.Revocation.Mode = "crl"
+			o.TLS.Lifecycle.Active = &good
+		}, RuleActiveRevocation, Pass},
+		{"revoked beats good", func(e *profile.Endpoint, o *probe.Observation) {
+			e.Policy.ForbidRevokedStatus = true
+			revoked := good
+			revoked.Status = "revoked"
+			o.TLS.Lifecycle.Active = &revoked
+		}, RuleRevocationStatus, Fail},
+		{"unknown not good", func(e *profile.Endpoint, o *probe.Observation) {
+			e.Policy.ForbidRevokedStatus = true
+			o.TLS.Lifecycle.Staple.Status = "unknown"
+		}, RuleRevocationStatus, Fail},
+		{"SCT count", func(e *profile.Endpoint, o *probe.Observation) { e.Policy.MinSCTCount = 1 }, RuleMinSCTCount, Pass},
+		{"SCT malformed", func(e *profile.Endpoint, o *probe.Observation) {
+			e.Policy.MinSCTCount = 1
+			o.TLS.Lifecycle.SCTError = "malformed"
+		}, RuleMinSCTCount, Fail},
+		{"missing handshake", func(e *profile.Endpoint, o *probe.Observation) { e.Policy.RequireOCSPStaple = true; o.TLS = nil }, RuleOCSPStaple, Skip},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			e, obs := endpoint(), healthy()
+			obs.TLS.Lifecycle = &probe.Lifecycle{Staple: good, SCTTimestamps: []time.Time{now}}
+			tt.change(&e, &obs)
+			got := statuses(Evaluate(e, obs, now))[tt.rule]
+			if got != tt.want {
+				t.Fatalf("%s = %s, want %s", tt.rule, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestSPIFFEIdentityPolicy(t *testing.T) {
+	tests := []struct {
+		name        string
+		id          string
+		trustDomain string
+		uris        []string
+		want        Status
+	}{
+		{
+			name: "exact ID", id: "spiffe://prod.example.org/ns/payments/sa/checkout",
+			uris: []string{"spiffe://prod.example.org/ns/payments/sa/checkout"}, want: Pass,
+		},
+		{
+			name: "trust domain", trustDomain: "prod.example.org",
+			uris: []string{"spiffe://prod.example.org/ns/payments/sa/refunds"}, want: Pass,
+		},
+		{
+			name: "exact ID mismatch", id: "spiffe://prod.example.org/ns/payments/sa/checkout",
+			uris: []string{"spiffe://prod.example.org/ns/payments/sa/refunds"}, want: Fail,
+		},
+		{
+			name: "trust domain suffix mismatch", trustDomain: "prod.example.org",
+			uris: []string{"spiffe://prod.example.org.evil/ns/payments/sa/checkout"}, want: Fail,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			e, obs := endpoint(), healthy()
+			e.SPIFFEID, e.SPIFFETrustDomain = tt.id, tt.trustDomain
+			obs.TLS.VerifiedChain[0].URISANs = tt.uris
+			if got := statuses(Evaluate(e, obs, now))[RuleSPIFFEIdentity]; got != tt.want {
+				t.Fatalf("SPIFFE identity status = %s, want %s", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestSPIFFEIdentityMismatchSkipsHTTPPolicy(t *testing.T) {
+	e, obs := endpoint(), healthy()
+	e.SPIFFEID = "spiffe://prod.example.org/ns/payments/sa/checkout"
+	obs.TLS.VerifiedChain[0].URISANs = []string{"spiffe://prod.example.org/ns/payments/sa/other"}
+	obs.TLS.SPIFFEIdentity = &probe.SPIFFEIdentity{
+		Mode: "spiffe_id", Expected: e.SPIFFEID, Matched: false,
+	}
+	obs.Error = &probe.Failure{
+		Stage: probe.StageIdentity, Kind: probe.KindSPIFFEIdentity,
+		Message: "SPIFFE ID mismatch",
+	}
+	obs.HTTP = nil
+	result := statuses(Evaluate(e, obs, now))
+	if result[RuleSPIFFEIdentity] != Fail || result[RuleHTTPStatus] != Skip {
+		t.Fatalf("SPIFFE/HTTP statuses = %+v", result)
+	}
+}
+
+func TestEvaluateEveryReplicaAndConsistency(t *testing.T) {
+	e := endpoint()
+	e.Resolve = "all"
+	e.Policy.MinRemainingValidity = profile.Duration{}
+	future := now.Add(24 * time.Hour)
+	base := healthy()
+	base.Replicas = []probe.ReplicaObservation{
+		{Address: "127.0.0.1:443", HTTP: &probe.HTTPResult{Path: "/healthz", Status: 200}, TLS: &probe.TLSState{Version: profile.TLS13, CipherSuite: "TLS_AES_128_GCM_SHA256", VerifiedChain: []probe.Certificate{{SHA256: "leaf-a", NotAfter: future}}}},
+		{Address: "127.0.0.2:443", HTTP: &probe.HTTPResult{Path: "/healthz", Status: 200}, TLS: &probe.TLSState{Version: profile.TLS13, CipherSuite: "TLS_AES_128_GCM_SHA256", VerifiedChain: []probe.Certificate{{SHA256: "leaf-b", NotAfter: future}}}},
+	}
+	result := Evaluate(e, base, now)
+	got := statuses(result)
+	if result.Decision != Fail || got[RuleReplicaConsistency] != Fail {
+		t.Fatalf("divergent replicas = %+v", result)
+	}
+	base.Replicas[1].TLS.VerifiedChain[0].SHA256 = "leaf-a"
+	result = Evaluate(e, base, now)
+	if result.Decision != Pass || statuses(result)[RuleReplicaConsistency] != Pass {
+		t.Fatalf("consistent replicas = %+v", result)
+	}
+	base.Replicas[1].TLS = nil
+	base.Replicas[1].Error = &probe.Failure{Stage: probe.StageHandshake, Kind: probe.KindCertificateExpired, Message: "expired"}
+	result = Evaluate(e, base, now)
+	if result.Decision != Fail || statuses(result)[RuleServerVerified] != Fail {
+		t.Fatalf("failed replica did not fail endpoint = %+v", result)
+	}
+}
+
 func TestEvaluate(t *testing.T) {
 	tests := []struct {
 		name     string

@@ -15,6 +15,7 @@ import (
 	"encoding/pem"
 	"math/big"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"testing"
@@ -61,13 +62,17 @@ type Leaf struct {
 
 // Options shapes an issued leaf certificate.
 type Options struct {
-	CommonName string
-	DNSNames   []string
-	IPs        []net.IP
-	Usage      x509.ExtKeyUsage
-	NotBefore  time.Time
-	NotAfter   time.Time
-	Key        KeyType
+	CommonName            string
+	DNSNames              []string
+	IPs                   []net.IP
+	URIs                  []*url.URL
+	Usage                 x509.ExtKeyUsage
+	NotBefore             time.Time
+	NotAfter              time.Time
+	Key                   KeyType
+	OCSPServers           []string
+	CRLDistributionPoints []string
+	ExtraExtensions       []pkix.Extension
 }
 
 // CAOptions shapes a root or intermediate CA. MaxPathLen is the number of
@@ -77,6 +82,7 @@ type CAOptions struct {
 	Key          KeyType
 	MaxPathLen   int
 	PermittedDNS []string
+	CRLSign      bool
 }
 
 // NewCA returns a fresh root CA that may only issue leaf certificates.
@@ -165,6 +171,10 @@ func (ca *CA) Issue(o Options) *Leaf {
 		ExtKeyUsage:           []x509.ExtKeyUsage{o.Usage},
 		DNSNames:              o.DNSNames,
 		IPAddresses:           o.IPs,
+		URIs:                  o.URIs,
+		OCSPServer:            o.OCSPServers,
+		CRLDistributionPoints: o.CRLDistributionPoints,
+		ExtraExtensions:       o.ExtraExtensions,
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, ca.Cert, key.Public(), ca.Key)
 	if err != nil {
@@ -218,6 +228,9 @@ func caTemplate(t testing.TB, o CAOptions) *x509.Certificate {
 		BasicConstraintsValid: true,
 		KeyUsage:              x509.KeyUsageCertSign,
 		PermittedDNSDomains:   o.PermittedDNS,
+	}
+	if o.CRLSign {
+		tmpl.KeyUsage |= x509.KeyUsageCRLSign
 	}
 	switch {
 	case o.MaxPathLen == 0:

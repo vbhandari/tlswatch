@@ -162,6 +162,10 @@ func TestRunRecordsSessionResumption(t *testing.T) {
 	if second.TLS.PeerCertificatesCount != 0 || len(second.TLS.VerifiedChain) == 0 {
 		t.Fatalf("resumed TLS evidence = %+v", second.TLS)
 	}
+	if second.TLS.Lifecycle == nil || second.TLS.Lifecycle.Staple.Valid ||
+		second.TLS.Lifecycle.Staple.Error == "" {
+		t.Fatalf("resumed staple evidence = %+v", second.TLS.Lifecycle)
+	}
 	for _, cert := range second.TLS.VerifiedChain {
 		if cert.SentByPeer != nil {
 			t.Errorf("resumed certificate has sent-by-peer evidence: %+v", cert)

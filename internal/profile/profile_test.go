@@ -87,6 +87,52 @@ func TestParseValidProfile(t *testing.T) {
 	}
 }
 
+func TestParseSPIFFEIdentityModes(t *testing.T) {
+	tests := []struct {
+		name        string
+		fields      string
+		wantID      string
+		wantDomain  string
+		wantSNIName string
+	}{
+		{
+			name:   "exact ID without SNI",
+			fields: "    spiffe_id: spiffe://prod.example.org/ns/payments/sa/checkout\n",
+			wantID: "spiffe://prod.example.org/ns/payments/sa/checkout",
+		},
+		{
+			name:       "trust domain with DNS-verified SNI override",
+			fields:     "    server_name: sni.example.org\n    spiffe_trust_domain: prod.example.org\n",
+			wantDomain: "prod.example.org", wantSNIName: "sni.example.org",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			raw := "version: 1\nendpoints:\n  - name: spiffe\n    address: 127.0.0.1:443\n    trust: {ca_file: ca.pem}\n" + tt.fields
+			file, err := Parse([]byte(raw), t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			endpoint := file.Endpoints[0]
+			if endpoint.SPIFFEID != tt.wantID || endpoint.SPIFFETrustDomain != tt.wantDomain ||
+				endpoint.ServerName != tt.wantSNIName {
+				t.Fatalf("SPIFFE endpoint = %+v", endpoint)
+			}
+		})
+	}
+}
+
+func TestLoadSPIFFELabExample(t *testing.T) {
+	file, err := Load(filepath.Join("..", "..", "examples", "spiffe.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(file.Endpoints) != 1 || file.Endpoints[0].SPIFFEID != "spiffe://lab.test/ns/tlswatch/sa/server" ||
+		file.Endpoints[0].ServerName != "" || file.Endpoints[0].ClientCertificate == nil {
+		t.Fatalf("SPIFFE lab example = %+v", file.Endpoints)
+	}
+}
+
 func TestLabExampleProfileIncludesM11Policy(t *testing.T) {
 	file, err := Load(filepath.Join("..", "..", "examples", "lab.yaml"))
 	if err != nil {
@@ -126,9 +172,18 @@ func TestParseRejectsInvalidProfiles(t *testing.T) {
 		{"zero timeout", endpoint("    timeout: 0s\n"), "timeout: must be greater than 0"},
 		{"unsupported tls version", endpoint("    policy: {min_tls_version: \"1.1\"}\n"), "min_tls_version"},
 		{"negative validity", endpoint("    policy: {min_remaining_validity: -1h}\n"), "must not be negative"},
+		{"unknown revocation mode", endpoint("    revocation: {mode: automatic}\n"), "revocation.mode"},
+		{"negative OCSP validity", endpoint("    policy: {min_ocsp_remaining_validity: -1h}\n"), "min_ocsp_remaining_validity"},
+		{"negative SCT count", endpoint("    policy: {min_sct_count: -1}\n"), "min_sct_count"},
+		{"excessive SCT count", endpoint("    policy: {min_sct_count: 1001}\n"), "min_sct_count"},
 		{"empty algorithm list", endpoint("    policy: {allowed_public_key_algorithms: []}\n"), "must not be empty"},
 		{"unknown algorithm", endpoint("    policy: {allowed_public_key_algorithms: [DSA]}\n"), "\"DSA\" must be"},
 		{"lowercase algorithm", endpoint("    policy: {allowed_public_key_algorithms: [rsa]}\n"), "\"rsa\" must be"},
+		{"missing DNS identity", "version: 1\nendpoints:\n  - name: lab\n    address: localhost:443\n    trust: {ca_file: ca.pem}\n", "server_name: is required"},
+		{"invalid SPIFFE ID", endpoint("    spiffe_id: spiffe://example.org/a/../b\n"), "spiffe_id"},
+		{"both SPIFFE selectors", endpoint("    spiffe_id: spiffe://example.org/a\n    spiffe_trust_domain: example.org\n"), "mutually exclusive"},
+		{"invalid SPIFFE trust domain", endpoint("    spiffe_trust_domain: 127.0.0.1\n"), "spiffe_trust_domain"},
+		{"IP SNI override", strings.Replace(endpoint("    spiffe_id: spiffe://example.org/a\n"), "server_name: localhost", "server_name: 127.0.0.1", 1), "SNI override must be a DNS name"},
 		{"duplicate algorithm", endpoint("    policy: {allowed_public_key_algorithms: [RSA, RSA]}\n"), "more than once"},
 		{"weak rsa floor", endpoint("    policy: {min_rsa_bits: 1024}\n"), "min_rsa_bits: must be from 2048"},
 		{"empty ALPN", endpoint("    alpn: []\n"), "alpn: must list"},
@@ -155,6 +210,7 @@ func TestParseRejectsInvalidProfiles(t *testing.T) {
 		{"bad name", strings.Replace(endpoint(""), "name: lab", "name: Lab Server", 1), "name: must match"},
 		{"duplicate name", "version: 1\nendpoints:\n" + strings.Repeat("  - {name: lab, address: \"h:1\", server_name: h, trust: {ca_file: ca.pem}}\n", 2), "duplicates endpoints[0]"},
 	}
+
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			_, err := Parse([]byte(tt.yaml), ".")
@@ -163,6 +219,52 @@ func TestParseRejectsInvalidProfiles(t *testing.T) {
 			}
 			if !strings.Contains(err.Error(), tt.want) {
 				t.Fatalf("error = %q, want it to contain %q", err, tt.want)
+			}
+		})
+	}
+}
+
+func TestParseM13Settings(t *testing.T) {
+	input := "version: 1\nendpoints:\n  - name: lab\n    address: 127.0.0.1:443\n    server_name: localhost\n    trust: {ca_file: ca.pem}\n    revocation: {mode: ocsp}\n    policy: {require_ocsp_staple: true, min_ocsp_remaining_validity: 30m, forbid_revoked_status: true, min_sct_count: 2}\n"
+	file, err := Parse([]byte(input), ".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := file.Endpoints[0]
+	if e.Revocation.Mode != "ocsp" || !e.Policy.RequireOCSPStaple || e.Policy.MinOCSPRemainingValidity.Duration != 30*time.Minute ||
+		!e.Policy.ForbidRevokedStatus || e.Policy.MinSCTCount != 2 {
+		t.Fatalf("M13 settings = %+v", e)
+	}
+}
+
+func TestParseM14Settings(t *testing.T) {
+	tests := []struct {
+		name    string
+		fields  string
+		wantErr string
+	}{
+		{"resolve all", "    resolve: all\n", ""},
+		{"SMTP", "    starttls: smtp\n", ""},
+		{"PostgreSQL", "    starttls: postgres\n", ""},
+		{"IMAP", "    starttls: imap\n", ""},
+		{"unknown resolver mode", "    resolve: first\n", "resolve: must be all"},
+		{"literal IP with resolve all", "    resolve: all\n", "requires a DNS hostname"},
+		{"unknown protocol", "    starttls: mysql\n", "starttls: must be"},
+		{"HTTP with STARTTLS", "    starttls: smtp\n    http: {path: /, expect_status: 200}\n", "cannot be combined"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			address := "replicas.example:443"
+			if strings.Contains(tt.name, "literal IP") {
+				address = "127.0.0.1:443"
+			}
+			input := "version: 1\nendpoints:\n  - name: lab\n    address: " + address + "\n    server_name: localhost\n    trust: {ca_file: ca.pem}\n" + tt.fields
+			_, err := Parse([]byte(input), ".")
+			if tt.wantErr == "" && err != nil {
+				t.Fatal(err)
+			}
+			if tt.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tt.wantErr)) {
+				t.Fatalf("Parse error = %v, want %q", err, tt.wantErr)
 			}
 		})
 	}

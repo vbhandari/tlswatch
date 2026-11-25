@@ -1,0 +1,16 @@
+version: 1
+endpoints:
+  - name: spiffe-lab
+    address: localhost:8443
+    spiffe_id: spiffe://lab.test/ns/tlswatch/sa/server
+    timeout: 5s
+    trust:
+      ca_file: ../lab/generated/ca.pem
+    client_certificate:
+      cert_file: ../lab/generated/spiffe-client-chain.pem
+      key_file: ../lab/generated/spiffe-client-key.pem
+    http:
+      path: /healthz
+      expect_status: 200
+    policy:
+      min_remaining_validity: 15m

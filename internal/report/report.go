@@ -14,8 +14,8 @@ import (
 )
 
 // SchemaVersion changes whenever the report shape or a field's meaning changes.
-// Version 4 adds ALPN, key-exchange, resumption, and phase-timing evidence.
-const SchemaVersion = 4
+// Version 7 adds SPIFFE URI SANs and identity verification evidence.
+const SchemaVersion = 7
 
 // Report is the top-level JSON document.
 type Report struct {
@@ -46,8 +46,15 @@ type Result struct {
 // Drift compares verified TLS evidence with the previous verified observation
 // for this endpoint. A non-nil Drift with no changes means evidence was stable.
 type Drift struct {
-	ComparedWith time.Time     `json:"compared_with"`
-	Changes      []DriftChange `json:"changes"`
+	ComparedWith time.Time      `json:"compared_with"`
+	Changes      []DriftChange  `json:"changes"`
+	Replicas     []ReplicaDrift `json:"replicas,omitempty"`
+}
+
+// ReplicaDrift compares one resolved IP with its previous observation.
+type ReplicaDrift struct {
+	Address string        `json:"address"`
+	Changes []DriftChange `json:"changes"`
 }
 
 // DriftChange describes one changed observation field.
@@ -66,6 +73,8 @@ const (
 	DriftCipherSuite      = "cipher_suite"
 	DriftALPN             = "alpn"
 	DriftKeyExchangeGroup = "key_exchange_group"
+	DriftReplicaAdded     = "replica_added"
+	DriftReplicaRemoved   = "replica_removed"
 )
 
 // New builds a report and its summary.
@@ -104,20 +113,24 @@ func (r Report) Encode(w io.Writer) error {
 // WriteFile writes the report via a temporary file and rename, so readers
 // never observe a partially written report.
 func (r Report) WriteFile(path string) error {
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".tlswatch-report-*.json")
+	return writeAtomic(path, "report", r.Encode)
+}
+
+func writeAtomic(path, label string, encode func(io.Writer) error) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".tlswatch-"+label+"-*")
 	if err != nil {
-		return fmt.Errorf("create report: %w", err)
+		return fmt.Errorf("create %s: %w", label, err)
 	}
 	defer os.Remove(tmp.Name())
-	if err := r.Encode(tmp); err != nil {
+	if err := encode(tmp); err != nil {
 		tmp.Close()
-		return fmt.Errorf("write report: %w", err)
+		return fmt.Errorf("write %s: %w", label, err)
 	}
 	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("write report: %w", err)
+		return fmt.Errorf("write %s: %w", label, err)
 	}
 	if err := os.Rename(tmp.Name(), path); err != nil {
-		return fmt.Errorf("replace report: %w", err)
+		return fmt.Errorf("replace %s: %w", label, err)
 	}
 	return nil
 }

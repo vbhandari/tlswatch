@@ -70,8 +70,8 @@ func TestGenerateCertificates(t *testing.T) {
 		t.Fatal(err)
 	}
 	entries, err := os.ReadDir(out)
-	if err != nil || len(entries) != 11 {
-		t.Fatalf("expected ten files and a fixtures directory, got %d: %v", len(entries), err)
+	if err != nil || len(entries) != 17 {
+		t.Fatalf("expected sixteen files and a fixtures directory, got %d: %v", len(entries), err)
 	}
 	fixtures, err := os.ReadDir(filepath.Join(out, "fixtures"))
 	if err != nil || len(fixtures) != 4 {
@@ -81,6 +81,8 @@ func TestGenerateCertificates(t *testing.T) {
 	intermediate := readCertificate(t, out, "intermediate.pem")
 	server := readCertificate(t, out, "server.pem")
 	client := readCertificate(t, out, "client.pem")
+	serverSVID := readCertificate(t, out, "spiffe-server.pem")
+	clientSVID := readCertificate(t, out, "spiffe-client.pem")
 	if !ca.IsCA || !ca.BasicConstraintsValid || ca.MaxPathLenZero || ca.MaxPathLen != 1 ||
 		ca.KeyUsage != x509.KeyUsageCertSign|x509.KeyUsageCRLSign || len(ca.ExtKeyUsage) != 0 {
 		t.Fatal("unexpected root CA constraints")
@@ -96,7 +98,7 @@ func TestGenerateCertificates(t *testing.T) {
 		!bytes.Equal(intermediate.AuthorityKeyId, ca.SubjectKeyId) {
 		t.Fatalf("intermediate is not issued by the root: %v", err)
 	}
-	for _, leaf := range []*x509.Certificate{server, client} {
+	for _, leaf := range []*x509.Certificate{server, client, serverSVID, clientSVID} {
 		if err := leaf.CheckSignatureFrom(intermediate); err != nil ||
 			!bytes.Equal(leaf.AuthorityKeyId, intermediate.SubjectKeyId) {
 			t.Fatalf("%s is not issued by the intermediate: %v", leaf.Subject, err)
@@ -110,6 +112,13 @@ func TestGenerateCertificates(t *testing.T) {
 		len(client.ExtKeyUsage) != 1 || client.ExtKeyUsage[0] != x509.ExtKeyUsageClientAuth {
 		t.Fatal("unexpected client usages or constraints")
 	}
+	if len(serverSVID.URIs) != 1 || serverSVID.URIs[0].String() != "spiffe://lab.test/ns/tlswatch/sa/server" ||
+		len(serverSVID.ExtKeyUsage) != 1 || serverSVID.ExtKeyUsage[0] != x509.ExtKeyUsageServerAuth ||
+		len(serverSVID.DNSNames) != 0 || len(serverSVID.IPAddresses) != 0 ||
+		len(clientSVID.URIs) != 1 || clientSVID.URIs[0].String() != "spiffe://lab.test/ns/tlswatch/sa/client" ||
+		len(clientSVID.ExtKeyUsage) != 1 || clientSVID.ExtKeyUsage[0] != x509.ExtKeyUsageClientAuth {
+		t.Fatal("unexpected SPIFFE SVID URI SANs or usages")
+	}
 	if len(server.DNSNames) != 1 || server.DNSNames[0] != "localhost" || len(server.IPAddresses) != 2 ||
 		server.IPAddresses[0].String() != "127.0.0.1" || server.IPAddresses[1].String() != "::1" {
 		t.Fatal("unexpected SANs")
@@ -117,10 +126,14 @@ func TestGenerateCertificates(t *testing.T) {
 	if !ca.NotBefore.Equal(now.Add(-5*time.Minute)) || !server.NotBefore.Equal(ca.NotBefore) ||
 		!client.NotBefore.Equal(ca.NotBefore) || !intermediate.NotBefore.Equal(ca.NotBefore) ||
 		!ca.NotAfter.Equal(now.Add(24*time.Hour)) || !intermediate.NotAfter.Equal(ca.NotAfter) ||
-		!server.NotAfter.Equal(now.Add(12*time.Hour)) || !client.NotAfter.Equal(now.Add(12*time.Hour)) {
+		!server.NotAfter.Equal(now.Add(12*time.Hour)) || !client.NotAfter.Equal(now.Add(12*time.Hour)) ||
+		!serverSVID.NotAfter.Equal(now.Add(12*time.Hour)) || !clientSVID.NotAfter.Equal(now.Add(12*time.Hour)) {
 		t.Fatal("unexpected disposable certificate validity")
 	}
-	for name, leaf := range map[string]*x509.Certificate{"server-chain.pem": server, "client-chain.pem": client} {
+	for name, leaf := range map[string]*x509.Certificate{
+		"server-chain.pem": server, "client-chain.pem": client,
+		"spiffe-server-chain.pem": serverSVID, "spiffe-client-chain.pem": clientSVID,
+	} {
 		chain := readChain(t, out, name)
 		if len(chain) != 2 || !chain[0].Equal(leaf) || !chain[1].Equal(intermediate) {
 			t.Fatalf("%s is not leaf followed by intermediate", name)
@@ -152,6 +165,21 @@ func TestGenerateCertificates(t *testing.T) {
 		KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 	}); err == nil {
 		t.Fatal("client certificate unexpectedly verifies for server authentication")
+	}
+	for _, svid := range []struct {
+		cert  *x509.Certificate
+		usage x509.ExtKeyUsage
+	}{
+		{serverSVID, x509.ExtKeyUsageServerAuth},
+		{clientSVID, x509.ExtKeyUsageClientAuth},
+	} {
+		chains, err := svid.cert.Verify(x509.VerifyOptions{
+			Roots: roots, Intermediates: intermediates, CurrentTime: now,
+			KeyUsages: []x509.ExtKeyUsage{svid.usage},
+		})
+		if err != nil || len(chains) != 1 || len(chains[0]) != 3 {
+			t.Fatalf("verify SPIFFE SVID %s: chains=%d, err=%v", svid.cert.Subject, len(chains), err)
+		}
 	}
 
 	for _, fixture := range []struct {
@@ -188,6 +216,8 @@ func TestGenerateCertificates(t *testing.T) {
 		{intermediate, "intermediate-key.pem"},
 		{server, "server-key.pem"},
 		{client, "client-key.pem"},
+		{serverSVID, "spiffe-server-key.pem"},
+		{clientSVID, "spiffe-client-key.pem"},
 	} {
 		if item.cert.SerialNumber.Sign() <= 0 || item.cert.SerialNumber.BitLen() > 128 {
 			t.Fatal("serial is not a positive 128-bit-or-smaller number")
@@ -218,6 +248,7 @@ func TestGenerateCertificates(t *testing.T) {
 		}
 		for _, key := range []string{
 			"ca-key.pem", "intermediate-key.pem", "server-key.pem", "client-key.pem",
+			"spiffe-server-key.pem", "spiffe-client-key.pem",
 			filepath.Join("fixtures", "pathlen-key.pem"), filepath.Join("fixtures", "name-constrained-key.pem"),
 		} {
 			info, err := os.Stat(filepath.Join(out, key))
