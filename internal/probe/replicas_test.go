@@ -21,21 +21,33 @@ func (f resolverFunc) LookupIPAddr(ctx context.Context, host string) ([]net.IPAd
 	return f(ctx, host)
 }
 
-func serveReplicaPair(t *testing.T, first, second *testpki.Leaf) string {
+// serveReplicaPair serves two certificates on one port at two loopback IPs and
+// returns the profile address and the IPs a resolver should return. macOS only
+// configures 127.0.0.1, so ::1 is used when 127.0.0.2 cannot be bound.
+func serveReplicaPair(t *testing.T, first, second *testpki.Leaf) (string, []net.IP) {
 	t.Helper()
-	temporary, err := net.Listen("tcp", "127.0.0.1:0")
+	primary, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	port := temporary.Addr().(*net.TCPAddr).Port
-	temporary.Close()
-	addresses := []string{"127.0.0.1:" + strconv.Itoa(port), "127.0.0.2:" + strconv.Itoa(port)}
-	for i, address := range addresses {
-		listener, err := net.Listen("tcp", address)
-		if err != nil {
-			t.Fatal(err)
+	t.Cleanup(func() { primary.Close() })
+	port := strconv.Itoa(primary.Addr().(*net.TCPAddr).Port)
+	var secondary net.Listener
+	var secondIP net.IP
+	var bindErrors []error
+	for _, candidate := range []string{"127.0.0.2", "::1"} {
+		listener, err := net.Listen("tcp", net.JoinHostPort(candidate, port))
+		if err == nil {
+			secondary, secondIP = listener, net.ParseIP(candidate)
+			break
 		}
-		t.Cleanup(func() { listener.Close() })
+		bindErrors = append(bindErrors, err)
+	}
+	if secondary == nil {
+		t.Skipf("no second loopback address is available: %v", errors.Join(bindErrors...))
+	}
+	t.Cleanup(func() { secondary.Close() })
+	for i, listener := range []net.Listener{primary, secondary} {
 		leaf := first
 		if i == 1 {
 			leaf = second
@@ -56,13 +68,13 @@ func serveReplicaPair(t *testing.T, first, second *testpki.Leaf) string {
 			}
 		}(listener, leaf)
 	}
-	return "replicas.test:" + strconv.Itoa(port)
+	return "replicas.test:" + port, []net.IP{net.ParseIP("127.0.0.1"), secondIP}
 }
 
 func TestRunFansOutAndChecksEveryReplica(t *testing.T) {
 	l := newLab(t)
 	first, second := l.ca.Localhost(time.Time{}), l.ca.Localhost(time.Time{})
-	address := serveReplicaPair(t, first, second)
+	address, ips := serveReplicaPair(t, first, second)
 	e := l.endpoint(t, address)
 	e.Resolve = "all"
 	e.HTTP = nil
@@ -76,7 +88,7 @@ func TestRunFansOutAndChecksEveryReplica(t *testing.T) {
 		if host != "replicas.test" {
 			t.Errorf("resolved host = %q", host)
 		}
-		return []net.IPAddr{{IP: net.ParseIP("127.0.0.1")}, {IP: net.ParseIP("127.0.0.2")}, {IP: net.ParseIP("127.0.0.1")}}, nil
+		return []net.IPAddr{{IP: ips[0]}, {IP: ips[1]}, {IP: ips[0]}}, nil
 	})
 	obs := RunWithResolver(context.Background(), target, nil, resolver)
 	if obs.Error != nil || len(obs.Replicas) != 2 || calls.Load() != 1 || len(obs.ResolvedAddresses) != 2 {
@@ -99,7 +111,7 @@ func TestRunReplicaFanoutRequiresEveryReplicaToPass(t *testing.T) {
 	l := newLab(t)
 	first := l.ca.Localhost(time.Time{})
 	untrusted := testpki.NewCA(t, "untrusted replica CA").Localhost(time.Time{})
-	address := serveReplicaPair(t, first, untrusted)
+	address, ips := serveReplicaPair(t, first, untrusted)
 	e := l.endpoint(t, address)
 	e.Resolve = "all"
 	e.HTTP = nil
@@ -108,7 +120,7 @@ func TestRunReplicaFanoutRequiresEveryReplicaToPass(t *testing.T) {
 		t.Fatal(err)
 	}
 	resolver := resolverFunc(func(context.Context, string) ([]net.IPAddr, error) {
-		return []net.IPAddr{{IP: net.ParseIP("127.0.0.1")}, {IP: net.ParseIP("127.0.0.2")}}, nil
+		return []net.IPAddr{{IP: ips[0]}, {IP: ips[1]}}, nil
 	})
 	obs := RunWithResolver(context.Background(), target, nil, resolver)
 	if len(obs.Replicas) != 2 || obs.Replicas[0].TLS == nil || obs.Replicas[1].Error == nil {
