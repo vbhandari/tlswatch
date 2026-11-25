@@ -1,6 +1,7 @@
 package probe
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -106,6 +107,32 @@ func TestRunObservesVerifiedHandshakeAndHTTP(t *testing.T) {
 	if obs.Timings == nil || obs.Timings.ConnectMS == nil ||
 		obs.Timings.HandshakeMS == nil || obs.Timings.HTTPMS == nil || obs.Timings.DNSMS != nil {
 		t.Errorf("timings = %+v, duration = %dms", obs.Timings, obs.DurationMS)
+	}
+}
+
+func TestHTTPRequestURLHandlesScopedIPv6(t *testing.T) {
+	e := profile.Endpoint{
+		Address: "[fe80::1%eth0]:443",
+		HTTP:    &profile.HTTP{Path: "/healthz"},
+	}
+	requestURL, host, err := httpRequestURL(e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := requestURL.String(), "https://[fe80::1%25eth0]/healthz"; got != want {
+		t.Fatalf("request URL = %q, want %q", got, want)
+	}
+	req, err := http.NewRequest(http.MethodGet, requestURL.String(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Host = host
+	var wire bytes.Buffer
+	if err := req.Write(&wire); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(wire.String(), "Host: [fe80::1]\r\n") {
+		t.Fatalf("request Host header is not zone-safe: %q", wire.String())
 	}
 }
 

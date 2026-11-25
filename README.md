@@ -107,7 +107,8 @@ completed run, and stops after the required finite run count. Its defaults
 and limits are documented in the [profile and report reference](docs/profiles.md).
 `monitor` is a separate continuous service with jitter, credential reloads,
 per-profile retention, and optional signed transition alerts; see the
-[monitor guide](docs/profiles.md#continuous-monitoring-m19).
+[monitor guide](docs/profiles.md#continuous-monitoring-m19). For private HTTPS
+webhook receivers, `-webhook-ca-file` adds a PEM CA bundle to system trust roots.
 `serve-history` exposes the existing database read-only on `127.0.0.1:8080`;
 `serve-remote` provides a separate TLS 1.3 mTLS listener. Both offer a
 read-only explorer at `/explorer`; see the

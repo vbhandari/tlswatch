@@ -13,6 +13,11 @@ endpoints:
   - name: lab-mtls               # required; lowercase, digits, . _ -; unique
     address: "localhost:8443"    # required host:port that is dialed
     server_name: localhost       # required; name verified against the certificate
+    # M16: set exactly one identity selector; remove server_name for URI-only SVIDs.
+    # spiffe_id: spiffe://lab.test/ns/tlswatch/sa/server
+    # spiffe_trust_domain: lab.test
+    # M17: pq_preferred offers hybrid and classical groups; classical excludes hybrids.
+    # key_exchange: pq_preferred
     # resolve: all                # optional; check every DNS IP under one server_name
     # starttls: smtp              # postgres, smtp, or imap; remove the http section
     timeout: 5s                  # optional Go duration string; default 10s, max 2m
@@ -45,6 +50,9 @@ endpoints:
       require_sent_intermediates: true         # server must send every intermediate
       pinned_spki_sha256:                      # 1 to 16 lowercase hex SHA-256 values
         - 0000000000000000000000000000000000000000000000000000000000000000
+      # M17 options; classical key_exchange conflicts with require_pq_key_exchange.
+      # require_pq_key_exchange: true
+      # max_chain_bytes: 4096
 ```
 
 - Relative file paths resolve from the profile file's directory, not the
@@ -200,11 +208,12 @@ observations do not replace verified TLS history baselines.
 1. **Observe** (`internal/probe`): dial, run the TLS handshake with the
    profile's CA file as the only roots, and optionally send one HTTP/1.1 GET on that same
    verified connection. Failures record a stage (`connect`, `handshake`,
-   `http`) and kind (for example `unknown_authority`, `hostname_mismatch`,
-   `certificate_expired`, `name_constraint_violation`,
-   `path_length_exceeded`, `certificate_invalid`, `tls_alert`, `timeout`). Peer certificates that
-   failed verification appear as `unverified_certificates`; they are
-   diagnostics, not trusted identities.
+   `identity`, or `http`) and kind (for example `unknown_authority`,
+   `hostname_mismatch`, `certificate_expired`, `name_constraint_violation`,
+   `path_length_exceeded`, `certificate_invalid`, `tls_alert`, `timeout`,
+   `canceled`, or `spiffe_identity_mismatch`). Peer certificates that failed
+   verification appear as `unverified_certificates`; they are diagnostics,
+   not trusted identities.
 2. **Evaluate** (`internal/policy`): apply rules to the evidence. Each finding
    is `pass`, `fail`, or `skip`. A skip means earlier evidence was missing; it
    is never a pass on its own.
@@ -232,6 +241,8 @@ observations do not replace verified TLS history baselines.
 | `min_sct_count` | positive count configured | fewer embedded SCTs than required, or SCT data is malformed |
 | `replica_consistency` | `resolve: all` | resolved replicas disagree on negotiated TLS parameters or verified certificate chain, or persisted history detects a per-IP change |
 | `spiffe_identity` | `spiffe_id` or `spiffe_trust_domain` configured | no verified URI SAN matches the configured identity |
+| `require_pq_key_exchange` | `policy.require_pq_key_exchange: true` | negotiated group is classical, unavailable, or unrecognized |
+| `max_chain_bytes` | `policy.max_chain_bytes` configured | verified-chain DER size exceeds the maximum or is unavailable |
 
 "Non-root" means the verified chain without its final trust anchor; a leaf
 that is itself the anchor is still checked. Roots are excluded because the
@@ -427,9 +438,10 @@ previous cycle and delivery complete, multiplied by a random factor in
 and `-concurrency` is 1–32 (default 1). Cycles never overlap. Policy failures
 are recorded and do not stop the service. Ctrl+C and Unix SIGTERM stop it;
 an interrupted cycle is discarded, so cancellation cannot create a false
-transition. A graceful stop returns 0; operational or delivery errors return 2.
+transition. A graceful stop returns 0; fatal operational errors return 2.
 
-The profile, CA bundle, client certificates, and webhook secret are reloaded
+The profile, CA bundle, client certificates, webhook secret, and optional
+webhook CA bundle are reloaded
 between cycles on all platforms. Unix SIGHUP also requests a reload while
 waiting, or after the current cycle. Windows has no SIGHUP; its next-cycle
 reload provides rotation support. Reload is all-or-nothing: a failure is
@@ -446,7 +458,8 @@ monitor per profile/database pair.
 
 The optional webhook requires both `-webhook` and `-webhook-secret-file`.
 Only HTTPS is accepted, except HTTP to a literal loopback IP for local labs.
-HTTPS uses the platform's standard TLS trust; redirects are not followed.
+HTTPS uses the platform's standard TLS trust; `-webhook-ca-file` adds a PEM
+bundle of trusted roots for private HTTPS receivers. Redirects are not followed.
 The secret file must contain 16–65536 raw bytes (including any newline); keep
 it private and do not commit it. The POST body is versioned JSON containing an
 event ID, timestamp, profile, endpoint, prior/current decisions, event types,
@@ -460,8 +473,11 @@ emit one event when the decision changes or new evidence drift occurs (both
 types can appear in the same event). Results, events, and pruning commit in
 one SQLite transaction. Delivery is ordered and **at least once**: a 2xx
 response acknowledges an event; network errors, timeouts, redirects, and
-non-2xx responses leave it pending and stop the process with exit 2. A
-supervisor can restart it; pending events are delivered before new checks.
+non-2xx responses leave it pending. The error is logged and monitoring
+continues, retrying after exponential backoff of up to one minute at cycle
+boundaries. At most one queued event is delivered per cycle, so an extended
+outage or high event volume can grow the outbox until delivery catches up.
+On startup, the oldest pending event is attempted before the first check.
 A crash after delivery but before acknowledgement may cause a duplicate.
 Pending events are bound to their original URL; changing or removing the
 webhook while events are pending fails explicitly. Retries use the currently

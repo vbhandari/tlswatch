@@ -50,7 +50,7 @@ const usage = `Usage:
   tlswatch check    -profiles FILE [-report FILE|-] [-junit FILE|-] [-sarif FILE|-] [-metrics FILE|-] [-concurrency N] [-db FILE]
   tlswatch audit    -profiles FILE [-report FILE|-]
   tlswatch watch    -profiles FILE -runs N [-interval D] [-concurrency N] [-db FILE]
-  tlswatch monitor  -profiles FILE -db FILE [-interval D] [-jitter F] [-max-runs N] [-retain-days N] [-webhook URL -webhook-secret-file FILE]
+  tlswatch monitor  -profiles FILE -db FILE [-interval D] [-jitter F] [-concurrency N] [-max-runs N] [-retain-days N] [-webhook URL -webhook-secret-file FILE [-webhook-ca-file FILE]]
   tlswatch history  -db FILE [-endpoint NAME] [-limit N]
   tlswatch inspect  [-format human|json] [-key PRIVATE_KEY_FILE] FILE
   tlswatch diff     [-format human|json] BEFORE.json AFTER.json
@@ -400,6 +400,9 @@ func auditCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	if *profilePath == "" {
 		return exitError, errors.New("audit: -profiles is required")
 	}
+	if err := validateCheckOutputPaths(*profilePath, "", *reportPath); err != nil {
+		return exitError, fmt.Errorf("audit: %w", err)
+	}
 	file, err := profile.Load(*profilePath)
 	if err != nil {
 		return exitError, fmt.Errorf("%s: %w", *profilePath, err)
@@ -581,12 +584,24 @@ func showHistory(args []string, stdout, stderr io.Writer) error {
 	}
 	for _, entry := range entries {
 		version, fingerprint := "", ""
-		if entry.Result.Observation.TLS != nil {
-			version = entry.Result.Observation.TLS.Version
-			chain := entry.Result.Observation.TLS.VerifiedChain
-			if len(chain) > 0 {
-				fingerprint = chain[0].SHA256
+		if tlsState := entry.Result.Observation.TLS; tlsState != nil {
+			version = tlsState.Version
+			if len(tlsState.VerifiedChain) > 0 {
+				fingerprint = tlsState.VerifiedChain[0].SHA256
 			}
+		} else {
+			var versions, fingerprints []string
+			for _, replica := range entry.Result.Observation.Replicas {
+				if replica.TLS != nil {
+					if replica.TLS.Version != "" {
+						versions = append(versions, replica.Address+"="+replica.TLS.Version)
+					}
+					if len(replica.TLS.VerifiedChain) > 0 && replica.TLS.VerifiedChain[0].SHA256 != "" {
+						fingerprints = append(fingerprints, replica.Address+"="+replica.TLS.VerifiedChain[0].SHA256)
+					}
+				}
+			}
+			version, fingerprint = strings.Join(versions, ", "), strings.Join(fingerprints, ", ")
 		}
 		if _, err := fmt.Fprintf(stdout, "%d\t%s\t%s\t%s\t%s\t%s\t%s\n",
 			entry.RunID, entry.CheckedAt.Format(time.RFC3339), entry.Result.Endpoint,
@@ -643,8 +658,12 @@ func writeInspectionSummary(w io.Writer, path string, doc artifact.Document) err
 		return fmt.Errorf("write inspection summary: %w", err)
 	}
 	for i, cert := range doc.Certificates {
-		if _, err := fmt.Fprintf(w, "  certificate %d: %s\n    issuer: %s\n    key: %s %d bits (%s)\n    sha256: %s\n    spki_sha256: %s\n    validity: %s to %s (%d seconds remaining)\n    SANs: DNS=%s IP=%s email=%s URI=%s\n    EKU: %s\n",
-			i, cert.Subject, cert.Issuer, cert.PublicKeyAlgorithm, cert.PublicKeyBits, cert.PublicKeyCurve,
+		key := fmt.Sprintf("%s %d bits", cert.PublicKeyAlgorithm, cert.PublicKeyBits)
+		if cert.PublicKeyCurve != "" {
+			key += " (" + cert.PublicKeyCurve + ")"
+		}
+		if _, err := fmt.Fprintf(w, "  certificate %d: %s\n    issuer: %s\n    key: %s\n    sha256: %s\n    spki_sha256: %s\n    validity: %s to %s (%d seconds remaining)\n    SANs: DNS=%s IP=%s email=%s URI=%s\n    EKU: %s\n",
+			i, cert.Subject, cert.Issuer, key,
 			cert.SHA256, cert.SPKISHA256,
 			cert.NotBefore.Format(time.RFC3339), cert.NotAfter.Format(time.RFC3339),
 			cert.RemainingValiditySeconds, strings.Join(cert.DNSNames, ","),
@@ -659,8 +678,12 @@ func writeInspectionSummary(w io.Writer, path string, doc artifact.Document) err
 		}
 	}
 	if doc.CSR != nil {
-		if _, err := fmt.Fprintf(w, "  CSR subject: %s\n  CSR key: %s %d bits (%s)\n  CSR signature valid: %t\n  CSR SANs: DNS=%s IP=%s email=%s URI=%s\n",
-			doc.CSR.Subject, doc.CSR.PublicKeyAlgorithm, doc.CSR.PublicKeyBits, doc.CSR.PublicKeyCurve,
+		key := fmt.Sprintf("%s %d bits", doc.CSR.PublicKeyAlgorithm, doc.CSR.PublicKeyBits)
+		if doc.CSR.PublicKeyCurve != "" {
+			key += " (" + doc.CSR.PublicKeyCurve + ")"
+		}
+		if _, err := fmt.Fprintf(w, "  CSR subject: %s\n  CSR key: %s\n  CSR signature valid: %t\n  CSR SANs: DNS=%s IP=%s email=%s URI=%s\n",
+			doc.CSR.Subject, key,
 			doc.CSR.SignatureValid, strings.Join(doc.CSR.DNSNames, ","),
 			strings.Join(doc.CSR.IPAddresses, ","), strings.Join(doc.CSR.EmailAddresses, ","), strings.Join(doc.CSR.URIs, ",")); err != nil {
 			return fmt.Errorf("write CSR summary: %w", err)
@@ -875,12 +898,18 @@ func historyDrift(drift *report.Drift) string {
 	if drift == nil {
 		return "not compared"
 	}
-	if len(drift.Changes) == 0 {
-		return "none"
-	}
 	var changes []string
 	for _, change := range drift.Changes {
 		changes = append(changes, fmt.Sprintf("%s: %s -> %s", change.Field, change.Previous, change.Current))
+	}
+	for _, replica := range drift.Replicas {
+		for _, change := range replica.Changes {
+			changes = append(changes, fmt.Sprintf("%s %s: %s -> %s", replica.Address,
+				change.Field, change.Previous, change.Current))
+		}
+	}
+	if len(changes) == 0 {
+		return "none"
 	}
 	return strings.Join(changes, ", ")
 }

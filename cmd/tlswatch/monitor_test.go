@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -20,6 +21,8 @@ import (
 
 	"github.com/vbhandari/tlswatch/internal/history"
 	"github.com/vbhandari/tlswatch/internal/policy"
+	"github.com/vbhandari/tlswatch/internal/probe"
+	"github.com/vbhandari/tlswatch/internal/report"
 	"github.com/vbhandari/tlswatch/internal/testpki"
 )
 
@@ -115,6 +118,68 @@ func TestMonitorSendsOnlyTransitionsAndStopsGracefully(t *testing.T) {
 		}
 	case <-time.After(8 * time.Second):
 		t.Fatal("monitor did not stop")
+	}
+}
+
+func TestMonitorContinuesRecordingWhenWebhookIsUnavailable(t *testing.T) {
+	ca := testpki.NewCA(t, "outage monitor CA")
+	dir := labDir(t, ca)
+	var status atomic.Int32
+	status.Store(http.StatusOK)
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(int(status.Load()))
+	}))
+	server.TLS = &tls.Config{Certificates: []tls.Certificate{ca.Localhost(time.Time{}).TLS}, MinVersion: tls.VersionTLS12}
+	server.Config.ErrorLog = log.New(io.Discard, "", 0)
+	server.StartTLS()
+	defer server.Close()
+	hook := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer hook.Close()
+	secret := testpki.WriteFile(t, dir, "secret", []byte("disposable-test-secret"))
+	path := writeProfile(t, dir, endpointYAML("api", server.Listener.Addr().String(), "    http: {path: /, expect_status: 200}\n"))
+	db := filepath.Join(dir, "monitor.db")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stdout, stderr := make(monitorOutput, 100), make(monitorOutput, 100)
+	done := make(chan error, 1)
+	go func() {
+		code, err := monitorCommand(ctx, []string{
+			"-profiles", path, "-db", db, "-interval", "1s", "-jitter", "0",
+			"-webhook", hook.URL, "-webhook-secret-file", secret,
+		}, stdout, stderr, nil)
+		if code != exitPass && err == nil {
+			err = fmt.Errorf("monitor exited with code %d", code)
+		}
+		done <- err
+	}()
+	waitMonitorOutput(t, stdout, "1 passed, 0 failed")
+	status.Store(http.StatusServiceUnavailable)
+	waitMonitorOutput(t, stdout, "0 passed, 1 failed")
+	waitMonitorOutput(t, stdout, "0 passed, 1 failed")
+	waitMonitorOutput(t, stderr, "webhook delivery failed")
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(8 * time.Second):
+		t.Fatal("monitor did not stop")
+	}
+	store, err := history.OpenReadOnly(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries, queryErr := store.History("", 10)
+	pending, pendingErr := store.PendingMonitorEvent(filepath.ToSlash(filepath.Clean(path)))
+	closeErr := store.Close()
+	if err := errors.Join(queryErr, pendingErr, closeErr); err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) < 3 || pending == nil {
+		t.Fatalf("outage stopped cycle recording or lost pending event: runs=%d pending=%+v", len(entries), pending)
 	}
 }
 
@@ -256,10 +321,45 @@ func TestMonitorRejectsInvalidSettings(t *testing.T) {
 		{"monitor", "-profiles", "profile.yaml", "-db", "history.db", "-jitter", "NaN"},
 		{"monitor", "-profiles", "profile.yaml", "-db", "history.db", "-max-runs", "0"},
 		{"monitor", "-profiles", "profile.yaml", "-db", "history.db", "-webhook", "https://example.org"},
+		{"monitor", "-profiles", "profile.yaml", "-db", "history.db", "-webhook-ca-file", "ca.pem"},
 	} {
 		code, _, stderr := runCLI(args...)
 		if code != exitError || stderr == "" {
 			t.Errorf("args %v: exit=%d, stderr=%q", args, code, stderr)
 		}
+
+	}
+}
+
+func TestMonitorRejectsDifferentDestinationForPendingEvents(t *testing.T) {
+	ca := testpki.NewCA(t, "pending monitor CA")
+	dir := labDir(t, ca)
+	path := writeProfile(t, dir, endpointYAML("api", "127.0.0.1:443", ""))
+	db := filepath.Join(dir, "monitor.db")
+	secret := testpki.WriteFile(t, dir, "secret", []byte("disposable-test-secret"))
+	store, err := history.Open(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	options := history.MonitorOptions{MaxRuns: 10, Notify: true, SinkID: "previous-sink"}
+	for _, status := range []policy.Status{policy.Pass, policy.Fail} {
+		run := report.New(path, now, []report.Result{{
+			Endpoint: "api", Decision: status,
+			Observation: probe.Observation{Endpoint: "api", Address: "127.0.0.1:443", ServerName: "localhost", StartedAt: now},
+		}})
+		if err := store.RecordMonitor(&run, options); err != nil {
+			store.Close()
+			t.Fatal(err)
+		}
+		now = now.Add(time.Second)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	code, _, stderr := runCLI("monitor", "-profiles", path, "-db", db,
+		"-webhook", "https://example.org/hook", "-webhook-secret-file", secret)
+	if code != exitError || !strings.Contains(stderr, "pending webhook events belong to a different destination") {
+		t.Fatalf("exit=%d stderr=%q", code, stderr)
 	}
 }

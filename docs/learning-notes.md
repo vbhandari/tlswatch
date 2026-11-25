@@ -509,8 +509,7 @@ before TLS; successful exchanges pass the same normal chain verification.
 5. Why does each fan-out connection need a fresh TLS session?
 
 **Review gate:** inspect the M14 implementation and local listener tests
-before approving M15. The deferred end-of-project teaching review remains for
-a later checkpoint.
+before approving M15. Complete the end-of-project teaching review after M20.
 
 ## M15: offline artifact inspection and report diffing
 
@@ -548,8 +547,8 @@ malformed files, bad run IDs, or I/O errors return `2`.
    bundle from an arbitrary collection of certificates?
 
 **Review gate:** inspect the artifact-inspection and report-diff tests, and
-answer these questions before advancing. The deferred end-of-project teaching
-review remains.
+answer these questions before advancing. Complete the end-of-project teaching
+review after M20.
 
 ## M16: SPIFFE workload identity and X.509-SVIDs
 
@@ -592,8 +591,25 @@ The lab generator and history tests verify SVID files and baseline behavior.
    authorization still a separate decision?
 
 **Review gate:** inspect the custom verifier path and focused mTLS tests, and
-answer these questions before approving M17. The deferred end-of-project
-teaching review remains.
+answer these questions before approving M17. Complete the end-of-project
+teaching review after M20.
+
+## M17: post-quantum readiness
+
+The `pq_preferred` profile mode offers hybrid `X25519MLKEM768` as well as
+classical groups; `classical` excludes hybrid groups. Hybrid preference can
+fall back to classical, so a separate policy is needed to require hybrid
+negotiation. A failed handshake retains its socket-byte counts for diagnosis.
+The verified-chain and peer-chain byte sizes sum certificate DER payloads;
+they are not the encrypted TLS Certificate-message size. Resumption can
+reuse a verified chain without sending certificates again.
+
+### M17 teach-back
+
+1. Why does offering a hybrid group not prove the peer negotiated one?
+2. How can comparing hybrid and classical failures help diagnose a middlebox?
+3. Why can socket-byte counts differ from the sum of DER certificate sizes?
+4. Why does a resumed session omit the peer-chain byte count?
 
 ## M18: bounded concurrency and CI reports
 
@@ -625,8 +641,8 @@ report schema.
    probes run concurrently?
 6. Why do the new report formats not require a JSON schema-version increment?
 
-**Review gate:** inspect concurrency and serializer tests. The deferred
-end-of-project teaching review remains.
+**Review gate:** inspect concurrency and serializer tests. Complete the
+end-of-project teaching review after M20.
 
 ## M19: continuous monitoring and transition alerts
 
@@ -641,7 +657,8 @@ The history run, transition detection, outbox inserts, and per-profile
 retention commit together. The first observation is a baseline; only a later
 decision transition or new drift queues an event. Webhook delivery signs the
 exact JSON bytes with HMAC-SHA256 and uses stable event IDs. Failures leave
-events pending and stop the process so a supervisor can restart it.
+events pending; monitoring continues and retries delivery with bounded backoff.
+Only one queued event is attempted per cycle, so outages can grow the outbox.
 Delivery is at least once, so receivers must verify signatures and deduplicate.
 Retention can remove older drift baselines and does not compact the database.
 
@@ -657,23 +674,6 @@ Retention can remove older drift baselines and does not compact the database.
 
 **Review gate:** review the outbox, retention, rotation, and delivery tests.
 
-## M17: post-quantum readiness
-
-The `pq_preferred` profile mode offers hybrid `X25519MLKEM768` as well as
-classical groups; `classical` excludes hybrid groups. Hybrid preference can
-fall back to classical, so a separate policy is needed to require hybrid
-negotiation. A failed handshake retains its socket-byte counts for diagnosis.
-The verified-chain and peer-chain byte sizes sum certificate DER payloads;
-they are not the encrypted TLS Certificate-message size. Resumption can
-reuse a verified chain without sending certificates again.
-
-### M17 teach-back
-
-1. Why does offering a hybrid group not prove the peer negotiated one?
-2. How can comparing hybrid and classical failures help diagnose a middlebox?
-3. Why can socket-byte counts differ from the sum of DER certificate sizes?
-4. Why does a resumed session omit the peer-chain byte count?
-
 ## M20: remote mTLS and history explorer
 
 `serve-history` remains loopback-only and unauthenticated. `serve-remote`
@@ -688,3 +688,20 @@ listeners expose the same-origin, read-only explorer and history API.
 2. What does mTLS authenticate, and what access control does it not provide?
 3. Why does a remote listener validate its expected host and certificate?
 4. Why should browser-rendered certificate names be treated as untrusted text?
+
+## End-of-project teaching review (M0–M20)
+
+Use this review after the milestone teach-backs to connect the complete system:
+
+1. Trace one check from strict profile parsing through verified observation,
+   independent policy evaluation, reporting, and optional history storage.
+2. Explain why an explicit trust root, certificate-chain verification, endpoint
+   identity, and application authorization are separate decisions.
+3. Choose an example where a policy finding must be `skip`, not `pass`, and
+   explain what evidence is missing.
+4. Compare a local lab test with a live endpoint check: what does each establish,
+   and what safety limits apply to audit, DNS fan-out, and revocation lookups?
+5. Explain how schema versions, transactional history, and drift records preserve
+   meaning across upgrades and repeated checks.
+6. Describe the security boundary of the history service: what loopback-only
+   access provides, what mTLS adds, and what it still does not authorize.

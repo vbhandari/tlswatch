@@ -1,11 +1,18 @@
 package spiffe
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestValidateID(t *testing.T) {
 	for _, value := range []string{
 		"spiffe://prod.example.org/ns/payments/sa/checkout",
 		"spiffe://localhost/workload",
+		"spiffe://prod_cluster.example.org/ns/payments/sa/checkout",
+		"spiffe://prod.example.org/ns/payments/sa_1/checkout.v2",
+		"spiffe://_example..org_/workload",
+		"spiffe://127.0.0.1/workload",
 	} {
 		if err := ValidateID(value); err != nil {
 			t.Errorf("ValidateID(%q): %v", value, err)
@@ -14,13 +21,29 @@ func TestValidateID(t *testing.T) {
 	for _, value := range []string{
 		"", "https://prod.example.org/workload", "spiffe://",
 		"spiffe://prod.example.org", "spiffe://prod.example.org/",
-		"spiffe://prod.example.org:443/workload", "spiffe://127.0.0.1/workload",
+		"spiffe://prod.example.org:443/workload",
 		"spiffe://prod.example.org/a/../b", "spiffe://prod.example.org/a//b",
 		"spiffe://prod.example.org/a?query", "spiffe://prod.example.org/a#fragment",
 		"spiffe://prod.example.org/a%2Fb",
+		"spiffe://Prod.example.org/workload",
+		"spiffe://prod.example.org/a/bad!segment",
+		"spiffe://prod.example.org/a/ümlaut",
 	} {
 		if err := ValidateID(value); err == nil {
 			t.Errorf("ValidateID(%q) unexpectedly succeeded", value)
+		}
+	}
+}
+
+func TestValidateTrustDomainSPIFFECharacterRules(t *testing.T) {
+	for _, value := range []string{"_domain", "foo..bar", "-domain-", "127.0.0.1", strings.Repeat("a", 255)} {
+		if err := ValidateTrustDomain(value); err != nil {
+			t.Errorf("ValidateTrustDomain(%q): %v", value, err)
+		}
+	}
+	for _, value := range []string{"", "Upper", "domain:443", "domain%2eexample", "domain@host", strings.Repeat("a", 256)} {
+		if err := ValidateTrustDomain(value); err == nil {
+			t.Errorf("ValidateTrustDomain(%q) unexpectedly succeeded", value)
 		}
 	}
 }

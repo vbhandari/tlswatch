@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/asn1"
 	"encoding/json"
 	"encoding/pem"
 	"strings"
@@ -13,6 +14,22 @@ import (
 
 	"github.com/vbhandari/tlswatch/internal/testpki"
 )
+
+func TestExtendedKeyUsageNamesMatchProbeConvention(t *testing.T) {
+	got := extendedKeyUsageNames(&x509.Certificate{
+		ExtKeyUsage:        []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageIPSECEndSystem},
+		UnknownExtKeyUsage: []asn1.ObjectIdentifier{{1, 2, 3}},
+	})
+	want := []string{"server_auth", "ext_key_usage_5", "1.2.3"}
+	if len(got) != len(want) {
+		t.Fatalf("extended key usages = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("extended key usage %d = %q, want %q", i, got[i], want[i])
+		}
+	}
+}
 
 func TestInspectCertificateBundleAndSeparateMatchingKey(t *testing.T) {
 	ca := testpki.NewCA(t, "inspection test CA")

@@ -106,6 +106,57 @@ func TestCompareDoesNotCallFailedReplicaRemoved(t *testing.T) {
 	}
 }
 
+func TestCompareReportsSPKIAndIssuerRotationAndKeyExchangeClass(t *testing.T) {
+	before := diffResult("api", policy.Pass, "", "1.3", "TLS_AES_128_GCM_SHA256")
+	before.Observation.TLS.KeyExchangeClass = "classical"
+	before.Observation.TLS.VerifiedChain = []probe.Certificate{
+		{SHA256: "leaf-a", SPKISHA256: "spki-a"},
+		{SHA256: "issuer-a"},
+	}
+	after := diffResult("api", policy.Pass, "", "1.3", "TLS_AES_128_GCM_SHA256")
+	after.Observation.TLS.KeyExchangeClass = "post_quantum_hybrid"
+	after.Observation.TLS.VerifiedChain = []probe.Certificate{
+		{SHA256: "leaf-b", SPKISHA256: "spki-b"},
+		{SHA256: "issuer-b"},
+	}
+
+	doc, err := Compare([]report.Result{before}, []report.Result{after})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fields := make(map[string]bool)
+	for _, change := range doc.Changes {
+		fields[change.Field] = true
+	}
+	for _, field := range []string{report.DriftLeafCertificate, report.DriftLeafSPKI, report.DriftIssuer, "key_exchange_class"} {
+		if !fields[field] {
+			t.Errorf("missing change for %s: %+v", field, doc.Changes)
+		}
+	}
+}
+
+func TestCompareDoesNotEmitEmptyAddressReplicaChangesAcrossResolveMode(t *testing.T) {
+	plain := diffResult("api", policy.Pass, "leaf-a", "1.3", "TLS_AES_128_GCM_SHA256")
+	replicated := report.Result{Endpoint: "api", Decision: policy.Pass, Observation: probe.Observation{
+		Resolve: "all",
+		Replicas: []probe.ReplicaObservation{{
+			Address: "127.0.0.1:443",
+			TLS:     &probe.TLSState{Version: "1.3", VerifiedChain: []probe.Certificate{{SHA256: "leaf-a"}}},
+		}},
+	}}
+	for _, pair := range [][2]report.Result{{plain, replicated}, {replicated, plain}} {
+		doc, err := Compare([]report.Result{pair[0]}, []report.Result{pair[1]})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, change := range doc.Changes {
+			if change.Address == "" && (change.Kind == ReplicaAdded || change.Kind == ReplicaRemoved) {
+				t.Errorf("resolve-mode transition emitted an empty-address replica change: %+v", change)
+			}
+		}
+	}
+}
+
 func TestCompareRejectsDuplicateAndEmptyEndpointNames(t *testing.T) {
 	for _, results := range [][]report.Result{
 		{{Endpoint: "duplicate"}, {Endpoint: "duplicate"}},

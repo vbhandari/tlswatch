@@ -81,7 +81,9 @@ The complete contract is in the [OpenAPI specification](openapi.yaml).
 
 `serve-remote` opens an existing database read-only and requires a server
 certificate, its private key, an explicit client CA bundle, and the DNS name
-or IP clients will use. The name must match the server certificate. The bind
+or IP clients will use. The name must match the server certificate, which
+must be currently valid and explicitly include the serverAuth extended key
+usage. The bind
 address is a literal IP; it defaults to `127.0.0.1:8443`, so external access
 requires an explicit non-loopback or wildcard bind.
 

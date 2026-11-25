@@ -44,14 +44,21 @@ func Upgrade(ctx context.Context, conn net.Conn, protocol string) error {
 	reader := bufio.NewReaderSize(conn, maxLineBytes)
 	switch protocol {
 	case Postgres:
-		return postgres(reader, conn)
+		err = postgres(reader, conn)
 	case SMTP:
-		return smtp(reader, conn)
+		err = smtp(reader, conn)
 	case IMAP:
-		return imap(reader, conn)
+		err = imap(reader, conn)
 	default:
 		return fmt.Errorf("unsupported STARTTLS protocol %q", protocol)
 	}
+	if err != nil {
+		return err
+	}
+	if reader.Buffered() > 0 {
+		return fmt.Errorf("%w: unexpected plaintext buffered after STARTTLS response", errRejected)
+	}
+	return nil
 }
 
 func setDeadline(ctx context.Context, conn net.Conn) (func() bool, error) {
@@ -137,18 +144,24 @@ func imap(reader *bufio.Reader, conn net.Conn) error {
 	if err := writeAll(conn, []byte("a001 STARTTLS\r\n")); err != nil {
 		return fmt.Errorf("send IMAP STARTTLS: %w", err)
 	}
-	reply, err := readLine(reader)
-	if err != nil {
-		return fmt.Errorf("IMAP STARTTLS: %w", err)
+	for i := 0; i < maxReplyLines; i++ {
+		reply, err := readLine(reader)
+		if err != nil {
+			return fmt.Errorf("IMAP STARTTLS: %w", err)
+		}
+		if strings.HasPrefix(reply, "* ") {
+			continue
+		}
+		fields := strings.Fields(reply)
+		if len(fields) < 2 || !strings.EqualFold(fields[0], "a001") {
+			return fmt.Errorf("%w: invalid IMAP tagged response", errRejected)
+		}
+		if !strings.EqualFold(fields[1], "OK") {
+			return fmt.Errorf("%w: IMAP replied %s", errRejected, fields[1])
+		}
+		return nil
 	}
-	fields := strings.Fields(reply)
-	if len(fields) < 2 || !strings.EqualFold(fields[0], "a001") {
-		return fmt.Errorf("%w: invalid IMAP tagged response", errRejected)
-	}
-	if !strings.EqualFold(fields[1], "OK") {
-		return fmt.Errorf("%w: IMAP replied %s", errRejected, fields[1])
-	}
-	return nil
+	return errors.New("IMAP response exceeds line limit")
 }
 
 func writeAll(w io.Writer, data []byte) error {

@@ -11,12 +11,12 @@ hierarchy), invalid-chain fixtures, and the runnable `labserver` command.
 M11 adds handshake negotiation and timing evidence, policy, and history drift;
 M12 adds a bounded active audit restricted to a literal loopback IP;
 the lab's `ca.pem`, `client-chain.pem`, and `client-key.pem` are referenced by
-[`examples/lab.yaml`](../examples/lab.yaml). See the M2a through M12 sections
-below. M16 adds URI-only SPIFFE SVIDs and an mTLS profile example.
-M18 adds concurrent checking and CI report exporters; M19 adds supervised
-monitoring and signed transition notifications. M17 compares hybrid and
-classical key exchange; M20 uses the disposable server and client credentials
-for an mTLS history listener.
+[`examples/lab.yaml`](../examples/lab.yaml). See the milestone sections below.
+M16 adds URI-only SPIFFE SVIDs and an mTLS profile example; M17 compares hybrid
+and classical key exchange. M18 adds concurrent checking and CI report
+exporters; M19 adds supervised monitoring and signed transition notifications.
+M20 uses the disposable server and client credentials for an mTLS history
+listener.
 
 ## Generate
 
@@ -119,8 +119,9 @@ keys.
 [GitHub Actions](../.github/workflows/ci.yml) checks formatting, build, vet, and
 tests on Windows, Linux, and macOS with the latest Go 1.27 patch. Actions are
 pinned to reviewed official commit revisions, repository access is read-only,
-checkout credentials are not persisted, and dependency caching is disabled
-because there is no `go.sum`. No private keys or other artifacts are uploaded.
+checkout credentials are not persisted, and dependency caching is disabled.
+The workflow uses the checked-in `go.sum` and uploads the Go test JSON event
+stream for 14 days; lab private keys are not written to the artifact directory.
 Native Go output and JSON remain primary; check reports also support JUnit,
 SARIF, and OpenMetrics. Local checks do not imply that a remote Actions run
 has executed.
@@ -488,6 +489,26 @@ The tests also prove that an identity mismatch sends no HTTP request, an
 untrusted URI-bearing certificate is rejected, and an identity failure does
 not replace the verified history baseline.
 
+## M17: post-quantum readiness
+
+The focused tests compare hybrid-preferred and classical-only negotiation
+against in-process TLS servers, exercise fallback to a classical server, and
+check chain-size and hybrid-key-exchange policies. They use no external
+services:
+
+```text
+go test -count=1 -v ./internal/probe -run 'TestKeyExchangeModesAndHandshakeSizes|TestPQPreferredFallsBackToClassicalServer'
+go test -count=1 -v ./internal/policy -run TestPQAndChainSizePolicy
+go test -count=1 -v ./internal/profile -run TestPQConfigurationValidation
+```
+
+In a local copy of `examples/lab.yaml`, use `key_exchange: pq_preferred` to
+offer a hybrid group and `policy.require_pq_key_exchange: true` to fail unless
+a recognized hybrid group was negotiated. `policy.max_chain_bytes` limits the
+verified-chain DER size, including the trusted root. These are separate
+concerns: preference can fall back to classical, while a failed handshake
+retains socket-byte evidence. See the [M17 profile reference](../docs/profiles.md#post-quantum-readiness-m17).
+
 ## M18: concurrent checks and CI reports
 
 The CLI remains sequential by default. To run up to four endpoints at once
@@ -527,3 +548,37 @@ The focused tests use disposable local TLS and HTTP servers:
 ```text
 go test -count=1 -v ./internal/history ./internal/monitor ./cmd/tlswatch -run 'TestMonitor|TestWebhook'
 ```
+
+## M20: remote mTLS history and explorer
+
+Use only a complete generated lab set and the loopback lab. The generator
+refuses to overwrite existing output; see the inspection and cleanup steps
+above before refreshing old material. Start the local server with its default
+certificate and require a client certificate:
+
+```text
+go run ./cmd/labserver -client-ca lab/generated/ca.pem
+```
+
+In another terminal, create history from the lab profile. In a third, expose
+that existing database through the TLS 1.3 mTLS listener on a separate local
+port:
+
+```text
+go run ./cmd/tlswatch check -profiles examples/lab.yaml -db tlswatch.db
+go run ./cmd/tlswatch serve-remote -db tlswatch.db -listen 127.0.0.1:9443 -host localhost -server-cert lab/generated/server-chain.pem -server-key lab/generated/server-key.pem -client-ca lab/generated/ca.pem
+```
+
+Open `https://localhost:9443/explorer` in a browser configured to trust the
+lab CA and present `client-chain.pem` with `client-key.pem`, or query the API
+with:
+
+```text
+curl --cacert lab/generated/ca.pem --cert lab/generated/client-chain.pem --key lab/generated/client-key.pem https://localhost:9443/api/v1/history
+```
+
+On PowerShell, invoke `curl.exe` to avoid its `curl` alias. This listener is
+for local demonstration only; every client trusted by the configured CA gets
+the same read-only access. The
+[history API guide](../docs/history-api.md#remote-mtls-and-explorer-m20)
+covers listener limits and deployment considerations.

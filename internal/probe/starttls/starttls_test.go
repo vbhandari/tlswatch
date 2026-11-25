@@ -54,7 +54,7 @@ func TestUpgradeProtocols(t *testing.T) {
 				t.Errorf("IMAP command = %q, err = %v", line, err)
 				return err
 			}
-			_, err := io.WriteString(conn, "a001 OK Begin TLS negotiation now\r\n")
+			_, err := io.WriteString(conn, "* CAPABILITY IMAP4rev1 STARTTLS\r\na001 OK Begin TLS negotiation now\r\n")
 			return err
 		}},
 	}
@@ -76,6 +76,23 @@ func TestUpgradeProtocols(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+func TestUpgradeRejectsBufferedPlaintextAfterTLSAcceptance(t *testing.T) {
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+	go func() {
+		reader := bufio.NewReader(server)
+		io.WriteString(server, "* OK ready\r\n")
+		reader.ReadString('\n')
+		io.WriteString(server, "a001 OK begin TLS\r\nunexpected plaintext")
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := Upgrade(ctx, client, IMAP); err == nil {
+		t.Fatal("Upgrade accepted buffered plaintext after IMAP STARTTLS acceptance")
 	}
 }
 

@@ -426,13 +426,16 @@ components:
       properties:
         stage:
           type: string
+          description: >-
+            Failure phase: connect, handshake, identity (SPIFFE identity
+            verification), or http.
         kind:
           type: string
           description: >-
             Failure class such as unknown_authority, hostname_mismatch,
             certificate_expired, name_constraint_violation,
             path_length_exceeded, certificate_invalid, tls_alert, timeout,
-            dns, network, or protocol.
+            canceled, spiffe_identity_mismatch, dns, network, or protocol.
         message:
           type: string
         unverified_certificates:

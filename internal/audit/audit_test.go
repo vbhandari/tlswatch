@@ -84,6 +84,41 @@ func TestValidateTargetRequiresLiteralLoopbackIP(t *testing.T) {
 	}
 }
 
+func TestValidateTargetRejectsUnsupportedSPIFFEAndSTARTTLS(t *testing.T) {
+	tests := []struct {
+		name     string
+		endpoint profile.Endpoint
+	}{
+		{"SPIFFE ID", profile.Endpoint{Address: "127.0.0.1:443", SPIFFEID: "spiffe://example.org/workload"}},
+		{"SPIFFE trust domain", profile.Endpoint{Address: "127.0.0.1:443", SPIFFETrustDomain: "example.org"}},
+		{"STARTTLS", profile.Endpoint{Address: "127.0.0.1:443", StartTLS: "smtp"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if err := ValidateTarget(tt.endpoint); err == nil {
+				t.Fatal("ValidateTarget unexpectedly accepted an unsupported target")
+			}
+		})
+	}
+}
+
+func TestSendsSNIOnlyForDNSNames(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		value string
+		want  bool
+	}{
+		{"empty", "", false},
+		{"DNS", "localhost", true},
+		{"IPv4", "127.0.0.1", false},
+		{"IPv6", "::1", false},
+	} {
+		if got := sendsSNI(tt.value); got != tt.want {
+			t.Errorf("%s sendsSNI(%q) = %t, want %t", tt.name, tt.value, got, tt.want)
+		}
+	}
+}
+
 func TestRunDetectsTLSBelowConfiguredMinimum(t *testing.T) {
 	ca := testpki.NewCA(t, "audit floor CA")
 	address := startServer(t, ca, func(config *tls.Config) {

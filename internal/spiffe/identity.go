@@ -3,7 +3,6 @@ package spiffe
 
 import (
 	"errors"
-	"net"
 	"net/url"
 	"strings"
 )
@@ -14,20 +13,14 @@ func ValidateID(value string) error {
 	return err
 }
 
-// ValidateTrustDomain checks a DNS-form SPIFFE trust domain.
+// ValidateTrustDomain checks a SPIFFE trust domain, which is not a DNS name.
 func ValidateTrustDomain(domain string) error {
-	if domain == "" || len(domain) > 253 || net.ParseIP(domain) != nil {
-		return errors.New("must be a DNS trust domain, not an IP address")
+	if domain == "" || len(domain) > 255 {
+		return errors.New("trust domain must contain 1 to 255 characters")
 	}
-	for _, label := range strings.Split(domain, ".") {
-		if len(label) == 0 || len(label) > 63 ||
-			!isAlphaNumeric(label[0]) || !isAlphaNumeric(label[len(label)-1]) {
-			return errors.New("must contain DNS labels with alphanumeric edges")
-		}
-		for i := 1; i < len(label)-1; i++ {
-			if !isAlphaNumeric(label[i]) && label[i] != '-' {
-				return errors.New("must contain only DNS label characters")
-			}
+	for i := 0; i < len(domain); i++ {
+		if !isLowerAlphaNumeric(domain[i]) && domain[i] != '.' && domain[i] != '-' && domain[i] != '_' {
+			return errors.New("must contain only lowercase trust-domain characters")
 		}
 	}
 	return nil
@@ -71,8 +64,14 @@ func parseID(value string) (*url.URL, error) {
 		return nil, err
 	}
 	for _, segment := range strings.Split(strings.TrimPrefix(parsed.Path, "/"), "/") {
-		if segment == "" || segment == "." || segment == ".." || strings.Contains(segment, "\\") {
+		if segment == "" || segment == "." || segment == ".." {
 			return nil, errors.New("path must contain non-empty segments other than . or ..")
+		}
+		for i := 0; i < len(segment); i++ {
+			char := segment[i]
+			if !isAlphaNumeric(char) && char != '-' && char != '_' && char != '.' {
+				return nil, errors.New("path segments may contain only alphanumeric characters, ., _, and -")
+			}
 		}
 	}
 	return parsed, nil
@@ -81,4 +80,8 @@ func parseID(value string) (*url.URL, error) {
 func isAlphaNumeric(char byte) bool {
 	return char >= 'a' && char <= 'z' || char >= 'A' && char <= 'Z' ||
 		char >= '0' && char <= '9'
+}
+
+func isLowerAlphaNumeric(char byte) bool {
+	return char >= 'a' && char <= 'z' || char >= '0' && char <= '9'
 }

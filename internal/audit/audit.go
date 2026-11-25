@@ -97,6 +97,12 @@ type config struct {
 // ValidateTarget rejects DNS names and all non-loopback addresses. Audits are
 // intentionally limited to an explicit local lab and never resolve hostnames.
 func ValidateTarget(e profile.Endpoint) error {
+	if e.SPIFFEID != "" || e.SPIFFETrustDomain != "" {
+		return errors.New("audit does not support SPIFFE identity targets")
+	}
+	if e.StartTLS != "" {
+		return errors.New("audit does not support STARTTLS targets")
+	}
 	host, _, err := net.SplitHostPort(e.Address)
 	if err != nil {
 		return fmt.Errorf("audit address must be a literal loopback IP: %w", err)
@@ -215,7 +221,7 @@ func handshake(ctx context.Context, e profile.Endpoint, material config, serverN
 			return verifyChain(state.PeerCertificates, material.roots)
 		}
 	}
-	return connect(ctx, e, tlsConfig, serverName != "" && net.ParseIP(serverName) == nil)
+	return connect(ctx, e, tlsConfig, sendsSNI(serverName))
 }
 
 func handshakeWithCiphers(ctx context.Context, e profile.Endpoint, material config, serverName string) (ProbeEvidence, error) {
@@ -231,7 +237,11 @@ func handshakeWithCiphers(ctx context.Context, e profile.Endpoint, material conf
 		},
 		NextProtos: append([]string(nil), e.ALPN...),
 	}
-	return connect(ctx, e, tlsConfig, net.ParseIP(serverName) == nil)
+	return connect(ctx, e, tlsConfig, sendsSNI(serverName))
+}
+
+func sendsSNI(serverName string) bool {
+	return serverName != "" && net.ParseIP(serverName) == nil
 }
 
 func verifyChain(certs []*x509.Certificate, roots *x509.CertPool) error {

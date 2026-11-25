@@ -19,7 +19,6 @@ import (
 	"net"
 	"net/url"
 	"os"
-	"strings"
 	"time"
 )
 
@@ -447,7 +446,7 @@ func extendedKeyUsageNames(cert *x509.Certificate) []string {
 		out = append(out, extKeyUsageName(usage))
 	}
 	for _, oid := range cert.UnknownExtKeyUsage {
-		out = append(out, "oid:"+oid.String())
+		out = append(out, oid.String())
 	}
 	return out
 }
@@ -456,12 +455,11 @@ func extKeyUsageName(usage x509.ExtKeyUsage) string {
 	names := map[x509.ExtKeyUsage]string{
 		x509.ExtKeyUsageAny: "any", x509.ExtKeyUsageServerAuth: "server_auth",
 		x509.ExtKeyUsageClientAuth: "client_auth", x509.ExtKeyUsageCodeSigning: "code_signing",
-		x509.ExtKeyUsageEmailProtection: "email_protection", x509.ExtKeyUsageIPSECEndSystem: "ipsec_end_system",
-		x509.ExtKeyUsageIPSECTunnel: "ipsec_tunnel", x509.ExtKeyUsageIPSECUser: "ipsec_user",
-		x509.ExtKeyUsageTimeStamping: "time_stamping", x509.ExtKeyUsageOCSPSigning: "ocsp_signing",
+		x509.ExtKeyUsageEmailProtection: "email_protection",
+		x509.ExtKeyUsageTimeStamping:    "time_stamping", x509.ExtKeyUsageOCSPSigning: "ocsp_signing",
 	}
 	if name, ok := names[usage]; ok {
 		return name
 	}
-	return "unknown:" + strings.TrimSpace(fmt.Sprint(int(usage)))
+	return fmt.Sprintf("ext_key_usage_%d", int(usage))
 }

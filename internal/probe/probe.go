@@ -24,6 +24,7 @@ import (
 	"net/url"
 	"os"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -543,17 +544,15 @@ func get(ctx context.Context, conn *tls.Conn, e profile.Endpoint) (int, time.Dur
 	stop := context.AfterFunc(ctx, func() { conn.SetDeadline(time.Unix(1, 0)) })
 	defer stop()
 
-	host := e.ServerName
-	if host == "" {
-		host, _, _ = net.SplitHostPort(e.Address)
-	}
-	if _, port, _ := net.SplitHostPort(e.Address); port != "443" {
-		host = net.JoinHostPort(host, port)
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+host+e.HTTP.Path, nil)
+	requestURL, host, err := httpRequestURL(e)
 	if err != nil {
 		return 0, time.Since(started), err
 	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, requestURL.String(), nil)
+	if err != nil {
+		return 0, time.Since(started), err
+	}
+	req.Host = host
 	req.Close = true
 	req.Header.Set("User-Agent", "tlswatch")
 	if err := req.Write(conn); err != nil {
@@ -566,6 +565,42 @@ func get(ctx context.Context, conn *tls.Conn, e profile.Endpoint) (int, time.Dur
 	defer resp.Body.Close()
 	io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 	return resp.StatusCode, ttfb, nil
+}
+
+func httpRequestURL(e profile.Endpoint) (*url.URL, string, error) {
+	addressHost, port, err := net.SplitHostPort(e.Address)
+	if err != nil {
+		return nil, "", fmt.Errorf("split HTTP endpoint address: %w", err)
+	}
+	host := e.ServerName
+	if host == "" {
+		host = addressHost
+	}
+	authority := host
+	if port != "443" {
+		authority = net.JoinHostPort(host, port)
+	} else if strings.Contains(host, ":") {
+		authority = "[" + host + "]"
+	}
+	path, err := url.ParseRequestURI(e.HTTP.Path)
+	if err != nil {
+		return nil, "", fmt.Errorf("parse HTTP request path: %w", err)
+	}
+	requestURL := &url.URL{
+		Scheme: "https", Host: authority,
+		Path: path.Path, RawPath: path.RawPath, RawQuery: path.RawQuery,
+	}
+	headerHost := host
+	if zone := strings.LastIndex(headerHost, "%"); zone >= 0 && strings.Contains(headerHost, ":") {
+		headerHost = headerHost[:zone]
+	}
+	hostHeader := headerHost
+	if port != "443" {
+		hostHeader = net.JoinHostPort(headerHost, port)
+	} else if strings.Contains(headerHost, ":") {
+		hostHeader = "[" + headerHost + "]"
+	}
+	return requestURL, hostHeader, nil
 }
 
 func readHTTPResponse(r io.Reader, req *http.Request, started time.Time) (*http.Response, time.Duration, error) {

@@ -49,6 +49,8 @@ go.work.sum
 /bin/
 /dist/
 /tlswatch
+/labcerts
+/labserver
 
 # Editor/IDE
 # .idea/

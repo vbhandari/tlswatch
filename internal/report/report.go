@@ -79,6 +79,9 @@ const (
 
 // New builds a report and its summary.
 func New(profilePath string, generatedAt time.Time, results []Result) Report {
+	if profilePath != "" {
+		profilePath = filepath.Clean(profilePath)
+	}
 	r := Report{
 		SchemaVersion: SchemaVersion,
 		Tool:          "tlswatch",

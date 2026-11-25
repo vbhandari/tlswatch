@@ -61,6 +61,16 @@ func TestReportJSONShape(t *testing.T) {
 	}
 }
 
+func TestNewNormalizesProfilePath(t *testing.T) {
+	got := New("./examples/lab.yaml", time.Now(), nil).Profile
+	if got != "examples/lab.yaml" {
+		t.Fatalf("profile path = %q", got)
+	}
+	if got := New("", time.Now(), nil).Profile; got != "" {
+		t.Fatalf("empty profile path = %q", got)
+	}
+}
+
 func TestReportIncludesSPIFFEEvidence(t *testing.T) {
 	const identity = "spiffe://prod.example.org/ns/payments/sa/checkout"
 	r := New("profile.yaml", time.Now(), []Result{{

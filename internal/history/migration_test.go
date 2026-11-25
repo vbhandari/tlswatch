@@ -3,7 +3,9 @@ package history
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -241,5 +243,50 @@ func TestVersion2DatabaseMigratesWithoutFalseHandshakeDrift(t *testing.T) {
 		if got[i] != want[i] {
 			t.Errorf("drift after migration = %v, want %v", got, want)
 		}
+	}
+}
+
+func TestVersion4DatabaseMigratesProfileRunIndex(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "v4.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range migrations[:schemaVersion-1] {
+		for _, statement := range step {
+			if _, err := db.Exec(statement); err != nil {
+				db.Close()
+				t.Fatal(err)
+			}
+		}
+	}
+	if _, err := db.Exec(fmt.Sprintf("PRAGMA user_version = %d", schemaVersion-1)); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open(v4): %v", err)
+	}
+	defer store.Close()
+	if version := userVersion(t, path); version != schemaVersion {
+		t.Fatalf("schema after migration = %d, want %d", version, schemaVersion)
+	}
+	db, err = sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var definition string
+	if err := db.QueryRow("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?",
+		"check_runs_profile_id").Scan(&definition); err != nil {
+		t.Fatalf("read profile run index: %v", err)
+	}
+	if !strings.Contains(definition, "ON check_runs(profile, id DESC)") {
+		t.Fatalf("profile run index definition = %q", definition)
 	}
 }

@@ -171,14 +171,8 @@ func compareEvidence(endpoint string, before, after probe.Observation) []Change 
 
 func indexTLS(observation probe.Observation) map[string]*probe.TLSState {
 	out := make(map[string]*probe.TLSState)
-	if len(observation.Replicas) != 0 {
-		for _, replica := range observation.Replicas {
-			out[replica.Address] = replica.TLS
-		}
-		return out
-	}
-	if observation.TLS != nil {
-		out[""] = observation.TLS
+	for _, replica := range observation.Replicas {
+		out[replica.Address] = replica.TLS
 	}
 	return out
 }
@@ -196,6 +190,12 @@ func compareTLS(endpoint, address string, before, after *probe.TLSState) []Chang
 			})
 		}
 	}
+	changes = append(changes, compareCertificateField(
+		endpoint, address, report.DriftLeafSPKI, leafSPKIFingerprint(before), leafSPKIFingerprint(after),
+	)...)
+	changes = append(changes, compareCertificateField(
+		endpoint, address, report.DriftIssuer, issuerFingerprint(before), issuerFingerprint(after),
+	)...)
 	parameters := []struct {
 		field string
 		old   string
@@ -205,6 +205,7 @@ func compareTLS(endpoint, address string, before, after *probe.TLSState) []Chang
 		{"cipher_suite", before.CipherSuite, after.CipherSuite},
 		{"alpn", before.ALPN, after.ALPN},
 		{"key_exchange_group", before.KeyExchangeGroup, after.KeyExchangeGroup},
+		{"key_exchange_class", before.KeyExchangeClass, after.KeyExchangeClass},
 	}
 	for _, parameter := range parameters {
 		if parameter.old != parameter.new {
@@ -223,9 +224,33 @@ func compareTLS(endpoint, address string, before, after *probe.TLSState) []Chang
 	return changes
 }
 
+func compareCertificateField(endpoint, address, field, before, after string) []Change {
+	if before == "" || after == "" || before == after {
+		return nil
+	}
+	return []Change{{
+		Endpoint: endpoint, Address: address, Kind: CertificateRotation,
+		Field: field, Before: before, After: after,
+	}}
+}
+
 func leafFingerprint(state *probe.TLSState) (string, bool) {
 	if state == nil || len(state.VerifiedChain) == 0 || state.VerifiedChain[0].SHA256 == "" {
 		return "", false
 	}
 	return state.VerifiedChain[0].SHA256, true
+}
+
+func leafSPKIFingerprint(state *probe.TLSState) string {
+	if state == nil || len(state.VerifiedChain) == 0 {
+		return ""
+	}
+	return state.VerifiedChain[0].SPKISHA256
+}
+
+func issuerFingerprint(state *probe.TLSState) string {
+	if state == nil || len(state.VerifiedChain) < 2 {
+		return ""
+	}
+	return state.VerifiedChain[1].SHA256
 }

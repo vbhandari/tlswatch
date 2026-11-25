@@ -24,7 +24,9 @@ function field(list, label, value) {
 function expiry(value) {
   const date = new Date(value);
   if (!value || Number.isNaN(date.getTime())) return "unavailable";
-  const days = Math.ceil((date.getTime() - Date.now()) / 86400000);
+  const remaining = date.getTime() - Date.now();
+  if (remaining < 0) return `${date.toISOString()} (expired ${Math.ceil(-remaining / 86400000)} days ago)`;
+  const days = Math.ceil(remaining / 86400000);
   return `${date.toISOString()} (${days} days remaining)`;
 }
 
@@ -66,9 +68,11 @@ function showDetails(item) {
     field(info, "Key exchange class", item.observation.tls.key_exchange_class);
   }
   details.append(info);
-  showChain(details, "Verified chain", item.observation.tls);
+  if (item.observation.tls || !(item.observation.replicas || []).length) {
+    showChain(details, "Endpoint verified chain", item.observation.tls);
+  }
   for (const replica of item.observation.replicas || []) {
-    showChain(details, `Replica ${replica.address}`, replica.tls);
+    showChain(details, `Replica ${replica.address} verified chain`, replica.tls);
   }
   details.append(node("h3", "Drift / rotations"));
   const changes = item.drift?.changes || [];

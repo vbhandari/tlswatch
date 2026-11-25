@@ -271,3 +271,68 @@ As you tackle any milestone above, continue the [learning notes](learning-notes.
 - **After M16–M17 (`v0.7`):**
   1. Why do SPIFFE X.509-SVIDs use URI SANs instead of DNS SANs, and why must trust-domain verification still stay strictly enabled?
   2. Why do hybrid post-quantum handshakes (`X25519MLKEM768`) combine a classical curve with ML-KEM rather than switching to ML-KEM alone immediately, and why can handshake byte size suddenly cause timeouts on legacy networks?
+
+---
+
+## Post-M20 Implementation Review (M0–M20)
+
+All packages currently build cleanly, pass `gofmt` and `go vet ./...`, and pass `go test -count=1 ./...`. Track the items below as a punch list before cutting `v1.0`.
+
+### 1. Defects & edge-case bugs
+
+- [x] **Replica drift baseline corruption after transient failures (`M7` / `M14`)** — [`internal/history/store.go`](../internal/history/store.go) (`compareReplicaPrevious`):
+  - `compareReplicaPrevious` queries `ORDER BY id DESC LIMIT 1` without requiring verified replica evidence (unlike `comparePrevious`, which filters `AND tls_version <> '' AND leaf_sha256 <> ''`).
+  - If Run 1 passes on replicas `A, B`, Run 2 hits a transient DNS error or timeout (`Replicas` empty or `replica.TLS == nil`), and Run 3 recovers with the same IPs and certificates, Run 3 compares against Run 2's empty `old` map, flags every healthy replica as `replica_added`, fails `replica_consistency` (`Decision = fail`), and loses real certificate/TLS drift relative to Run 1. A single-replica transient timeout in Run 2 similarly causes that replica to fail Run 3 as `replica_added`.
+  - Also exclude replicas with failed SPIFFE identity (`SPIFFEIdentity != nil && !SPIFFEIdentity.Matched`) when building `old`, matching `verifiedReplicaEvidence`.
+- [x] **`tlswatch history` drops TLS columns and replica drift for `resolve: all` (`M7` / `M14`)** — [`cmd/tlswatch/main.go`](../cmd/tlswatch/main.go) (`showHistory`, `historyDrift`):
+  - `showHistory` reads only `entry.Result.Observation.TLS` (always `nil` when `Observation.Replicas` is populated), leaving `TLS` and `LEAF SHA-256` blank.
+  - `historyDrift` returns `"none"` when `len(drift.Changes) == 0` without checking `drift.Replicas`, causing runs that failed on replica drift to display `DECISION = fail` with `DRIFT = none`.
+- [x] **IPv6 HTTP request URL fails on port `443` (`M5` / `M16`)** — [`internal/probe/probe.go`](../internal/probe/probe.go) (`get`):
+  - When `e.Address` uses port `443` (e.g., `[::1]:443`) and `host` is an IPv6 literal (`server_name: "::1"`, or SPIFFE mode with `server_name: ""` where `net.SplitHostPort` strips brackets to `"::1"`), `if port != "443"` skips `net.JoinHostPort`, producing `"https://::1/..."` and failing `http.NewRequestWithContext` (`invalid port ":1" after host`). Also handle IPv6 zone IDs (`%`) safely when constructing request URLs/Host headers.
+- [x] **SPIFFE ID and trust-domain validation diverges from the SPIFFE spec (`M16`)** — [`internal/spiffe/identity.go`](../internal/spiffe/identity.go):
+  - Per the SPIFFE standard (§2.1–2.2), trust domains must be lowercase `[a-z0-9._-]` (underscores allowed; uppercase forbidden) and path segments `[a-zA-Z0-9._-]`.
+  - `ValidateTrustDomain` currently allows uppercase `A-Z` (making `Match` case-sensitive for `spiffe_id` vs. case-insensitive via `strings.EqualFold` for `spiffe_trust_domain`) and rejects valid underscores `_`; `parseID` allows characters outside `[a-zA-Z0-9._-]` (such as `@`, `:`, `;`) in path segments. Note that `profile.go` also reuses `ValidateTrustDomain` for `server_name` SNI overrides, so separate DNS-hostname validation from SPIFFE trust-domain validation if needed.
+- [x] **`serve-history` port `80` `Host` header rejection & IPv6 `Host` normalization (`M9` / `M20`)** — [`internal/historyapi/handler.go`](../internal/historyapi/handler.go) (`NewRemoteHandler`, `allowedHost`):
+  - `allowedHost` permits portless `Host` headers only when `!h.local && h.port == "443"`. Binding `serve-history -listen 127.0.0.1:80` rejects standard HTTP requests (`Host: 127.0.0.1` or `Host: localhost`) with `421 Misdirected Request`.
+  - Normalize IPv6 `-host` values via `net.ParseIP` so non-canonical IPv6 representations accepted by `leaf.VerifyHostname` do not fail `strings.EqualFold` in `allowedHost`.
+- [x] **STARTTLS IMAP untagged lines and pre-TLS buffered data check (`M14`)** — [`internal/probe/starttls/starttls.go`](../internal/probe/starttls/starttls.go):
+  - `imap()` reads only a single line after `a001 STARTTLS\r\n`; RFC 3501 allows untagged responses (e.g., `* CAPABILITY ...`) before the tagged `a001 OK` line.
+  - `Upgrade` discards its 512-byte `bufio.Reader` without asserting `reader.Buffered() == 0`, silently dropping any pipelined plaintext bytes sent after `220` / `a001 OK` / `'S'` instead of rejecting unexpected pre-TLS data (CVE-2011-0411 class).
+- [x] **Profile path normalization in `monitor` (`M19`)** — [`cmd/tlswatch/monitor.go`](../cmd/tlswatch/monitor.go), [`internal/report/report.go`](../internal/report/report.go):
+  - Clean `profilePath` (`filepath.Clean` before `filepath.ToSlash`) so invoking `-profiles ./examples/lab.yaml` vs. `-profiles examples/lab.yaml` across restarts does not change the `profile` key used by `PendingMonitorEvent`, transition lookups, and `pruneRuns`.
+
+### 2. Incomplete cross-milestone interactions & polish
+
+- [x] **`tlswatch audit` behavior with SPIFFE (`M16`), STARTTLS (`M14`), and `-report` path safety (`M12`)** — [`internal/audit/audit.go`](../internal/audit/audit.go), [`cmd/tlswatch/main.go`](../cmd/tlswatch/main.go):
+  - Either support or explicitly reject URI-only SPIFFE (`server_name == ""`) and `starttls` profiles in `audit.ValidateTarget` instead of failing baseline as `inconclusive`.
+  - Fix `ServerNameSent` in `handshakeWithCiphers` (`serverName != "" && net.ParseIP(serverName) == nil`).
+  - Guard `audit -report` from overwriting `-profiles` (matching `validateCheckOutputPaths` in `check`).
+- [x] **`tlswatch diff` key/issuer rotation fields and `resolve: all` transition (`M10` / `M15`)** — [`internal/reportdiff/diff.go`](../internal/reportdiff/diff.go):
+  - Report `leaf_spki_sha256`, `issuer_sha256`, and `key_exchange_class` shifts in `compareTLS` so `diff` distinguishes key reuse from key/issuer rotation.
+  - Avoid emitting a spurious `replica_removed` with empty `Address: ""` when comparing snapshots before and after enabling `resolve: all`.
+- [x] **`tlswatch inspect` human output & EKU formatting consistency (`M15`)** — [`cmd/tlswatch/main.go`](../cmd/tlswatch/main.go), [`internal/artifact/inspect.go`](../internal/artifact/inspect.go):
+  - Omit empty parentheses `()` in `writeInspectionSummary` when `PublicKeyCurve` is empty (RSA / Ed25519 certificates and CSRs).
+  - Align EKU naming between `artifact` (`oid:...`, `unknown:...`) and `probe` (bare OID, `ext_key_usage_...`), or document the difference if intentional.
+- [x] **`serve-remote` startup checks & `/explorer` UX (`M20`)** — [`cmd/tlswatch/remote.go`](../cmd/tlswatch/remote.go), [`internal/historyapi/explorer.js`](../internal/historyapi/explorer.js), [`internal/historyapi/handler.go`](../internal/historyapi/handler.go):
+  - Validate at startup that `serve-remote`'s leaf certificate is within `[NotBefore, NotAfter]` and includes `serverAuth` EKU (and set `pair.Leaf = leaf`).
+  - In `explorer.js`, skip rendering `"Verified chain: No verified certificate chain recorded."` when `item.observation.replicas` is non-empty, and clarify `expiry()` messaging when a historical certificate is already past `not_after`. Consider handling `/explorer/` (trailing slash).
+
+### 3. Documentation, CLI usage & repository hygiene
+
+- [x] **Update [`docs/profiles.md`](profiles.md) and [`docs/openapi.yaml`](openapi.yaml):**
+  - Add M17 rules (`require_pq_key_exchange`, `max_chain_bytes`) to the policy rules reference table and add M16/M17 fields to the top reference YAML example in `profiles.md`.
+  - Include `identity` (`StageIdentity`), `spiffe_identity_mismatch`, and `canceled` in the failure stages/kinds descriptions in `profiles.md` and `openapi.yaml`.
+- [x] **Add `[-concurrency N]` to `monitor` usage string** in [`cmd/tlswatch/main.go`](../cmd/tlswatch/main.go).
+- [x] **Complete and order learning/lab docs:**
+  - Add the deferred end-of-project teaching review to [`docs/learning-notes.md`](learning-notes.md) (referenced as complete by `README.md` and `docs/README.md`, while still marked deferred inside `learning-notes.md`) and move `## M17` before `## M18`.
+  - Add `## M17` and `## M20` lab walkthrough sections to [`lab/README.md`](../lab/README.md), and update stale M1 claims in `lab/README.md` (`"because there is no go.sum"` and `"No private keys or other artifacts are uploaded"`).
+- [x] **Update [`.gitignore`](../.gitignore) and clean local workspace artifacts:**
+  - Add `/labcerts` and `/labserver` alongside `/tlswatch` in `.gitignore` for extensionless Unix builds.
+  - Remove untracked local `labcerts.exe` and regenerate stale M1-era `lab/generated/` before running `examples/lab.yaml` or `examples/spiffe.yaml`.
+
+### 4. Optional feature enhancements
+
+- [x] **`-webhook-ca-file` on `tlswatch monitor`** ([`internal/monitor/webhook.go`](../internal/monitor/webhook.go)): allow explicit trust roots for internal/lab HTTPS webhook receivers instead of relying solely on OS roots.
+- [x] **Resilient monitoring during webhook outages** ([`cmd/tlswatch/monitor.go`](../cmd/tlswatch/monitor.go)): add bounded delivery backoff or continue recording check cycles while draining `monitor_outbox` so a down webhook receiver does not halt TLS observation history.
+- [x] **Index `check_runs(profile, id DESC)`** ([`internal/history/store.go`](../internal/history/store.go)): avoid full-table scans during per-cycle `pruneRuns` when `-max-runs` is large.
+- [x] **Single-pass CI test run & race detector** ([`.github/workflows/ci.yml`](../.github/workflows/ci.yml)): avoid running `go test ./...` twice per OS, and consider `go test -race` on Linux/macOS jobs.

@@ -10,7 +10,9 @@ import (
 	"io"
 	"net"
 	"os"
+	"slices"
 	"strconv"
+	"time"
 
 	"github.com/vbhandari/tlswatch/internal/history"
 	"github.com/vbhandari/tlswatch/internal/historyapi"
@@ -49,9 +51,17 @@ func serveRemote(ctx context.Context, args []string, stdout, stderr io.Writer) (
 	if err != nil {
 		return fmt.Errorf("parse server certificate: %w", err)
 	}
+	now := time.Now()
+	if now.Before(leaf.NotBefore) || !now.Before(leaf.NotAfter) {
+		return errors.New("server certificate is not currently valid")
+	}
+	if !slices.Contains(leaf.ExtKeyUsage, x509.ExtKeyUsageServerAuth) {
+		return errors.New("server certificate must include server authentication extended key usage")
+	}
 	if err := leaf.VerifyHostname(*host); err != nil {
 		return fmt.Errorf("server certificate does not match -host: %w", err)
 	}
+	pair.Leaf = leaf
 	ca, err := os.ReadFile(*caFile)
 	if err != nil {
 		return fmt.Errorf("read client CA: %w", err)

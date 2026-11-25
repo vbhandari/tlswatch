@@ -25,7 +25,7 @@ import (
 )
 
 const (
-	schemaVersion = 4
+	schemaVersion = 5
 	// minReadVersion is the oldest schema the read-only API can query.
 	minReadVersion = 1
 	maxLimit       = 1000
@@ -247,6 +247,10 @@ var migrations = [][]string{
 			payload BLOB NOT NULL
 		)`,
 	},
+	{
+		`CREATE INDEX check_runs_profile_id
+			ON check_runs(profile, id DESC)`,
+	},
 }
 
 // Record adds a complete check run atomically and attaches drift against each
@@ -342,38 +346,89 @@ func (s *Store) record(run *report.Report, monitor *MonitorOptions) error {
 }
 
 func compareReplicaPrevious(tx *sql.Tx, result *report.Result) error {
-	var checkedAt, encoded string
-	err := tx.QueryRow(
+	rows, err := tx.Query(
 		`SELECT checked_at, result_json FROM endpoint_checks
 		 WHERE endpoint = ? AND address = ? AND server_name = ?
-		 ORDER BY id DESC LIMIT 1`,
+		 ORDER BY id DESC`,
 		result.Endpoint, result.Observation.Address, result.Observation.ServerName,
-	).Scan(&checkedAt, &encoded)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil
-	}
+	)
 	if err != nil {
 		return err
 	}
-	var previous report.Result
-	if err := json.Unmarshal([]byte(encoded), &previous); err != nil {
-		return fmt.Errorf("decode previous endpoint result: %w", err)
-	}
-	at, err := time.Parse(time.RFC3339Nano, checkedAt)
-	if err != nil {
-		return fmt.Errorf("parse previous timestamp: %w", err)
-	}
-	old := make(map[string]probe.ReplicaObservation, len(previous.Observation.Replicas))
-	for _, replica := range previous.Observation.Replicas {
-		if replica.TLS == nil || len(replica.TLS.VerifiedChain) == 0 {
+	defer rows.Close()
+	var (
+		at         time.Time
+		old        map[string]probe.ReplicaObservation
+		unresolved map[string]bool
+		added      = make(map[string]bool)
+	)
+	for rows.Next() {
+		var checkedAt, encoded string
+		if err := rows.Scan(&checkedAt, &encoded); err != nil {
+			return err
+		}
+		var previous report.Result
+		if err := json.Unmarshal([]byte(encoded), &previous); err != nil {
+			return fmt.Errorf("decode previous endpoint result: %w", err)
+		}
+		previousReplicas := make(map[string]probe.ReplicaObservation)
+		hasVerified := false
+		for _, replica := range previous.Observation.Replicas {
+			previousReplicas[replica.Address] = replica
+			evidence := verifiedReplicaEvidence(replica)
+			if evidence.version != "" && evidence.leaf != "" {
+				hasVerified = true
+			}
+		}
+		if !hasVerified {
 			continue
 		}
-		old[replica.Address] = replica
+		if old == nil {
+			at, err = time.Parse(time.RFC3339Nano, checkedAt)
+			if err != nil {
+				return fmt.Errorf("parse previous timestamp: %w", err)
+			}
+			old = previousReplicas
+			unresolved = make(map[string]bool)
+			for address, replica := range old {
+				evidence := verifiedReplicaEvidence(replica)
+				if evidence.version == "" || evidence.leaf == "" {
+					unresolved[address] = true
+				}
+			}
+		} else {
+			for address := range unresolved {
+				replica, present := previousReplicas[address]
+				if !present {
+					added[address] = true
+					delete(unresolved, address)
+					continue
+				}
+				evidence := verifiedReplicaEvidence(replica)
+				if evidence.version != "" && evidence.leaf != "" {
+					old[address] = replica
+					delete(unresolved, address)
+				}
+			}
+		}
+		if len(unresolved) == 0 {
+			break
+		}
 	}
-	current := make(map[string]bool, len(result.Observation.Replicas))
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if old == nil {
+		return nil
+	}
+	observed := make(map[string]bool, len(result.Observation.Replicas))
 	drift := &report.Drift{ComparedWith: at, Changes: []report.DriftChange{}, Replicas: []report.ReplicaDrift{}}
 	for _, replica := range result.Observation.Replicas {
-		current[replica.Address] = true
+		observed[replica.Address] = true
+		currentEvidence := verifiedReplicaEvidence(replica)
+		if currentEvidence.version == "" || currentEvidence.leaf == "" {
+			continue
+		}
 		prior, ok := old[replica.Address]
 		if !ok {
 			drift.Replicas = append(drift.Replicas, report.ReplicaDrift{
@@ -383,9 +438,13 @@ func compareReplicaPrevious(tx *sql.Tx, result *report.Result) error {
 			continue
 		}
 		previousEvidence := verifiedReplicaEvidence(prior)
-		currentEvidence := verifiedReplicaEvidence(replica)
-		if previousEvidence.version == "" || previousEvidence.leaf == "" ||
-			currentEvidence.version == "" || currentEvidence.leaf == "" {
+		if previousEvidence.version == "" || previousEvidence.leaf == "" {
+			if added[replica.Address] {
+				drift.Replicas = append(drift.Replicas, report.ReplicaDrift{
+					Address: replica.Address,
+					Changes: []report.DriftChange{{Field: report.DriftReplicaAdded, Current: replica.Address}},
+				})
+			}
 			continue
 		}
 		changes := compareEvidence(previousEvidence, currentEvidence)
@@ -393,8 +452,9 @@ func compareReplicaPrevious(tx *sql.Tx, result *report.Result) error {
 			drift.Replicas = append(drift.Replicas, report.ReplicaDrift{Address: replica.Address, Changes: changes})
 		}
 	}
-	for address := range old {
-		if !current[address] {
+	for address, prior := range old {
+		evidence := verifiedReplicaEvidence(prior)
+		if !observed[address] && evidence.version != "" && evidence.leaf != "" {
 			drift.Replicas = append(drift.Replicas, report.ReplicaDrift{
 				Address: address,
 				Changes: []report.DriftChange{{Field: report.DriftReplicaRemoved, Previous: address}},

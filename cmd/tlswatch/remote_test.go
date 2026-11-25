@@ -3,6 +3,9 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/asn1"
 	"io"
 	"net/http"
 	"os"
@@ -143,5 +146,50 @@ func TestServeRemoteRejectsCertificateHostMismatch(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "missing.db")); !os.IsNotExist(err) {
 		t.Fatalf("invalid configuration created a database: %v", err)
+	}
+}
+
+func TestServeRemoteRejectsInvalidServerCertificate(t *testing.T) {
+	now := time.Now()
+	ca := testpki.NewCA(t, "invalid remote server certificate CA")
+	tests := []struct {
+		name, want string
+		options    testpki.Options
+	}{
+		{"not yet valid", "server certificate is not currently valid", testpki.Options{
+			DNSNames: []string{"localhost"}, Usage: x509.ExtKeyUsageServerAuth,
+			NotBefore: now.Add(time.Hour), NotAfter: now.Add(2 * time.Hour),
+		}},
+		{"expired", "server certificate is not currently valid", testpki.Options{
+			DNSNames: []string{"localhost"}, Usage: x509.ExtKeyUsageServerAuth,
+			NotBefore: now.Add(-2 * time.Hour), NotAfter: now.Add(-time.Hour),
+		}},
+		{"client authentication only", "must include server authentication", testpki.Options{
+			DNSNames: []string{"localhost"}, Usage: x509.ExtKeyUsageClientAuth,
+		}},
+		{"any extended key usage", "must include server authentication", testpki.Options{
+			DNSNames: []string{"localhost"}, Usage: x509.ExtKeyUsageAny,
+		}},
+		{"unknown extended key usage", "must include server authentication", testpki.Options{
+			DNSNames: []string{"localhost"}, ExtraExtensions: []pkix.Extension{{
+				Id: asn1.ObjectIdentifier{2, 5, 29, 37}, Value: []byte{0x30, 0x04, 0x06, 0x02, 0x2a, 0x03},
+			}},
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			leaf := ca.Issue(tt.options)
+			_, _, stderr := runCLI("serve-remote", "-db", filepath.Join(dir, "missing.db"),
+				"-host", "localhost", "-server-cert", testpki.WriteFile(t, dir, "cert.pem", leaf.ChainPEM),
+				"-server-key", testpki.WriteFile(t, dir, "key.pem", leaf.KeyPEM),
+				"-client-ca", testpki.WriteFile(t, dir, "ca.pem", ca.CertPEM))
+			if !strings.Contains(stderr, tt.want) {
+				t.Fatalf("serve-remote error = %q, want substring %q", stderr, tt.want)
+			}
+			if _, err := os.Stat(filepath.Join(dir, "missing.db")); !os.IsNotExist(err) {
+				t.Fatalf("invalid server certificate created a database: %v", err)
+			}
+		})
 	}
 }

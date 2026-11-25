@@ -222,6 +222,53 @@ func TestHealthAndProblemResponses(t *testing.T) {
 	}
 }
 
+func TestAllowedHostSupportsDefaultPortAndCanonicalIPv6(t *testing.T) {
+	tests := []struct {
+		name string
+		addr *net.TCPAddr
+		host string
+		want int
+	}{
+		{"portless HTTP host", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 80}, "127.0.0.1", http.StatusOK},
+		{"canonical IPv6 with port", &net.TCPAddr{IP: net.ParseIP("::1"), Port: 8080}, "[0:0:0:0:0:0:0:1]:8080", http.StatusOK},
+		{"portless IPv6 default HTTP port", &net.TCPAddr{IP: net.ParseIP("::1"), Port: 80}, "[::1]", http.StatusOK},
+		{"malformed IPv6 host", &net.TCPAddr{IP: net.ParseIP("::1"), Port: 80}, "[[::1]]", http.StatusMisdirectedRequest},
+		{"unbracketed IPv6 host", &net.TCPAddr{IP: net.ParseIP("::1"), Port: 80}, "::1", http.StatusMisdirectedRequest},
+		{"portless non-default port", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 8080}, "127.0.0.1", http.StatusMisdirectedRequest},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			handler, err := NewHandler(staticReader{}, tt.addr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := request(handler, http.MethodGet, pathHealth, tt.host).Code; got != tt.want {
+				t.Fatalf("health status for Host %q = %d, want %d", tt.host, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestRemoteDefaultHostPortDependsOnHTTPS(t *testing.T) {
+	for _, tt := range []struct {
+		port int
+		host string
+		want int
+	}{
+		{443, "example.org", http.StatusOK},
+		{80, "example.org", http.StatusMisdirectedRequest},
+		{80, "example.org:80", http.StatusOK},
+	} {
+		handler, err := NewRemoteHandler(staticReader{}, &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: tt.port}, "example.org")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := request(handler, http.MethodGet, pathHealth, tt.host).Code; got != tt.want {
+			t.Errorf("remote port %d Host %q = %d, want %d", tt.port, tt.host, got, tt.want)
+		}
+	}
+}
+
 func TestOpenAPISpecParsesAndDeclaresRoutes(t *testing.T) {
 	data, err := os.ReadFile(filepath.Join("..", "..", "docs", "openapi.yaml"))
 	if err != nil {

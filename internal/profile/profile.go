@@ -18,6 +18,7 @@ import (
 	"regexp"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/vbhandari/tlswatch/internal/spiffe"
@@ -306,8 +307,8 @@ func (e *Endpoint) validate(baseDir string) []error {
 	} else if e.ServerName != "" {
 		if net.ParseIP(e.ServerName) != nil {
 			add("server_name: SPIFFE SNI override must be a DNS name")
-		} else if err := spiffe.ValidateTrustDomain(e.ServerName); err != nil {
-			add("server_name: SPIFFE SNI override must be a DNS name: %v", err)
+		} else if !validDNSName(e.ServerName) {
+			add("server_name: SPIFFE SNI override must be a DNS name")
 		}
 	}
 	if e.ALPN != nil {
@@ -443,6 +444,30 @@ func (e *Endpoint) validate(baseDir string) []error {
 		}
 	}
 	return errs
+}
+
+func validDNSName(name string) bool {
+	if name == "" || len(name) > 253 {
+		return false
+	}
+	for _, label := range strings.Split(name, ".") {
+		if len(label) == 0 || len(label) > 63 ||
+			!isDNSAlphaNumeric(label[0]) || !isDNSAlphaNumeric(label[len(label)-1]) {
+			return false
+		}
+		for i := 1; i < len(label)-1; i++ {
+			char := label[i]
+			if !isDNSAlphaNumeric(char) && char != '-' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func isDNSAlphaNumeric(char byte) bool {
+	return char >= 'a' && char <= 'z' || char >= 'A' && char <= 'Z' ||
+		char >= '0' && char <= '9'
 }
 
 func resolve(baseDir, path string) string {

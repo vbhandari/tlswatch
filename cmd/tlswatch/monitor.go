@@ -29,6 +29,7 @@ func monitorCommand(ctx context.Context, args []string, stdout, stderr io.Writer
 	maxRuns := flags.Int("max-runs", 1000, "maximum retained runs (1-1000000)")
 	webhookURL := flags.String("webhook", "", "HTTPS webhook URL (or literal loopback HTTP for labs)")
 	secretFile := flags.String("webhook-secret-file", "", "file containing raw webhook HMAC secret")
+	webhookCAFile := flags.String("webhook-ca-file", "", "additional PEM CA bundle for the HTTPS webhook")
 	if err := flags.Parse(args); err != nil {
 		return exitError, err
 	}
@@ -53,6 +54,9 @@ func monitorCommand(ctx context.Context, args []string, stdout, stderr io.Writer
 	if (*webhookURL == "") != (*secretFile == "") {
 		return exitError, errors.New("monitor: -webhook and -webhook-secret-file must be supplied together")
 	}
+	if *webhookCAFile != "" && *webhookURL == "" {
+		return exitError, errors.New("monitor: -webhook-ca-file requires -webhook and -webhook-secret-file")
+	}
 	profileKey, err := outputPathKey(*profilePath)
 	if err != nil {
 		return exitError, err
@@ -70,10 +74,11 @@ func monitorCommand(ctx context.Context, args []string, stdout, stderr io.Writer
 	}
 	var sink *monitor.Webhook
 	if *webhookURL != "" {
-		sink, err = monitor.NewWebhook(*webhookURL, *secretFile)
+		sink, err = monitor.NewWebhook(*webhookURL, *secretFile, *webhookCAFile)
 		if err != nil {
 			return exitError, err
 		}
+		defer func() { sink.CloseIdleConnections() }()
 	}
 	store, err := history.Open(*databasePath)
 	if err != nil {
@@ -85,7 +90,7 @@ func monitorCommand(ctx context.Context, args []string, stdout, stderr io.Writer
 			code = exitError
 		}
 	}()
-	normalizedProfile := filepath.ToSlash(*profilePath)
+	normalizedProfile := filepath.ToSlash(filepath.Clean(*profilePath))
 	pending, err := store.PendingMonitorEvent(normalizedProfile)
 	if err != nil {
 		return exitError, err
@@ -93,13 +98,35 @@ func monitorCommand(ctx context.Context, args []string, stdout, stderr io.Writer
 	if pending != nil && sink == nil {
 		return exitError, errors.New("monitor: pending webhook events require the original webhook configuration")
 	}
-	if sink != nil {
+	if pending != nil && pending.SinkID != sink.SinkID() {
+		return exitError, errors.New("monitor: pending webhook events belong to a different destination")
+	}
+	webhookRetryDelay := time.Second
+	nextWebhookAttempt := time.Time{}
+	deliverPending := func() error {
+		if sink == nil || time.Now().Before(nextWebhookAttempt) {
+			return nil
+		}
 		if err := sink.DeliverPending(ctx, store, normalizedProfile); err != nil {
 			if ctx.Err() != nil {
-				return exitPass, nil
+				return nil
 			}
-			return exitError, err
+			if _, writeErr := fmt.Fprintf(stderr, "monitor: webhook delivery failed; retrying in %s: %v\n", webhookRetryDelay, err); writeErr != nil {
+				return fmt.Errorf("write webhook delivery error: %w", writeErr)
+			}
+			nextWebhookAttempt = time.Now().Add(webhookRetryDelay)
+			webhookRetryDelay *= 2
+			if webhookRetryDelay > time.Minute {
+				webhookRetryDelay = time.Minute
+			}
+			return nil
 		}
+		webhookRetryDelay = time.Second
+		nextWebhookAttempt = time.Time{}
+		return nil
+	}
+	if err := deliverPending(); err != nil {
+		return exitError, err
 	}
 
 	reloadTargets := func() error {
@@ -109,10 +136,13 @@ func monitorCommand(ctx context.Context, args []string, stdout, stderr io.Writer
 		}
 		newSink := sink
 		if sink != nil {
-			newSink, err = monitor.NewWebhook(*webhookURL, *secretFile)
+			newSink, err = monitor.NewWebhook(*webhookURL, *secretFile, *webhookCAFile)
 			if err != nil {
 				return err
 			}
+		}
+		if sink != nil {
+			sink.CloseIdleConnections()
 		}
 		targets, sink = newTargets, newSink
 		return nil
@@ -150,13 +180,8 @@ func monitorCommand(ctx context.Context, args []string, stdout, stderr io.Writer
 			rep.Summary.Endpoints, rep.Summary.Passed, rep.Summary.Failed); err != nil {
 			return exitError, fmt.Errorf("write monitor summary: %w", err)
 		}
-		if sink != nil {
-			if err := sink.DeliverPending(ctx, store, normalizedProfile); err != nil {
-				if ctx.Err() != nil {
-					return exitPass, nil
-				}
-				return exitError, err
-			}
+		if err := deliverPending(); err != nil {
+			return exitError, err
 		}
 		delay := time.Duration(float64(*interval) * (1 + (2*rand.Float64()-1)*(*jitter)))
 		timer := time.NewTimer(delay)

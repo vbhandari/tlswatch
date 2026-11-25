@@ -105,6 +105,11 @@ func TestParseSPIFFEIdentityModes(t *testing.T) {
 			fields:     "    server_name: sni.example.org\n    spiffe_trust_domain: prod.example.org\n",
 			wantDomain: "prod.example.org", wantSNIName: "sni.example.org",
 		},
+		{
+			name:       "underscore trust domain and uppercase DNS SNI",
+			fields:     "    server_name: SNI.Example.org\n    spiffe_trust_domain: prod_cluster.example.org\n",
+			wantDomain: "prod_cluster.example.org", wantSNIName: "SNI.Example.org",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -182,7 +187,7 @@ func TestParseRejectsInvalidProfiles(t *testing.T) {
 		{"missing DNS identity", "version: 1\nendpoints:\n  - name: lab\n    address: localhost:443\n    trust: {ca_file: ca.pem}\n", "server_name: is required"},
 		{"invalid SPIFFE ID", endpoint("    spiffe_id: spiffe://example.org/a/../b\n"), "spiffe_id"},
 		{"both SPIFFE selectors", endpoint("    spiffe_id: spiffe://example.org/a\n    spiffe_trust_domain: example.org\n"), "mutually exclusive"},
-		{"invalid SPIFFE trust domain", endpoint("    spiffe_trust_domain: 127.0.0.1\n"), "spiffe_trust_domain"},
+		{"invalid SPIFFE trust domain", endpoint("    spiffe_trust_domain: Upper.example\n"), "spiffe_trust_domain"},
 		{"IP SNI override", strings.Replace(endpoint("    spiffe_id: spiffe://example.org/a\n"), "server_name: localhost", "server_name: 127.0.0.1", 1), "SNI override must be a DNS name"},
 		{"duplicate algorithm", endpoint("    policy: {allowed_public_key_algorithms: [RSA, RSA]}\n"), "more than once"},
 		{"weak rsa floor", endpoint("    policy: {min_rsa_bits: 1024}\n"), "min_rsa_bits: must be from 2048"},

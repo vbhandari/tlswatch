@@ -115,7 +115,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch r.URL.Path {
-	case "/explorer", "/explorer.js", "/explorer.css":
+	case "/explorer", "/explorer/", "/explorer.js", "/explorer.css":
 		if r.Method != http.MethodGet {
 			methodNotAllowed(w)
 			return
@@ -140,15 +140,34 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (h *handler) allowedHost(value string) bool {
 	host, port, err := net.SplitHostPort(value)
-	if err != nil && !h.local && h.port == "443" {
-		host, port = strings.Trim(value, "[]"), "443"
-	} else if err != nil {
-		return false
+	if err != nil {
+		defaultPort := (h.local && h.port == "80") || (!h.local && h.port == "443")
+		if !defaultPort {
+			return false
+		}
+		host, port = value, h.port
+		if strings.HasPrefix(value, "[") && strings.HasSuffix(value, "]") {
+			host = value[1 : len(value)-1]
+			if net.ParseIP(host) == nil {
+				return false
+			}
+		} else if strings.ContainsAny(value, "[]:") {
+			return false
+		}
 	}
 	if port != h.port {
 		return false
 	}
-	return strings.EqualFold(host, h.bindHost) || (h.local && strings.EqualFold(host, "localhost"))
+	return sameHost(host, h.bindHost) || (h.local && strings.EqualFold(host, "localhost"))
+}
+
+func sameHost(host, configured string) bool {
+	hostIP := net.ParseIP(host)
+	configuredIP := net.ParseIP(configured)
+	if hostIP != nil && configuredIP != nil {
+		return hostIP.Equal(configuredIP)
+	}
+	return strings.EqualFold(host, configured)
 }
 
 func (h *handler) getHistory(w http.ResponseWriter, r *http.Request) {

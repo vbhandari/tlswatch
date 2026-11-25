@@ -45,15 +45,15 @@ jobs:
       - name: Vet
         run: go vet ./...
       - name: Test generator and CLI
-        run: go test -count=1 -v ./...
-      - name: Produce test JSON and lab report
-        if: always()
         env:
           TLSWATCH_ARTIFACT_DIR: ${{ runner.temp }}/tlswatch-artifacts
         run: |
           New-Item -ItemType Directory -Force $env:TLSWATCH_ARTIFACT_DIR | Out-Null
-          go test -count=1 -json ./... > (Join-Path $env:TLSWATCH_ARTIFACT_DIR 'go-test.json')
-          exit $LASTEXITCODE
+          $testArgs = @('-count=1', '-json')
+          if ($env:RUNNER_OS -ne 'Windows') { $testArgs += '-race' }
+          go test @testArgs ./... | Tee-Object -FilePath (Join-Path $env:TLSWATCH_ARTIFACT_DIR 'go-test.json')
+          $testExitCode = $LASTEXITCODE
+          if ($testExitCode -ne 0) { exit $testExitCode }
       # Artifacts hold Go test events and a JSON report from disposable lab
       # certificates; no private keys are written to this directory.
       - name: Upload test and report artifacts

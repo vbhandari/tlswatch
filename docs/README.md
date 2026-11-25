@@ -354,7 +354,7 @@ configuration retained on errors. Interrupted cycles are not committed.
 
 History schema 4 adds a durable notification outbox. State transitions,
 new drift, and per-profile retention are committed with their run. Events
-are HMAC-SHA256 signed, retried on restart after delivery errors, and
+are HMAC-SHA256 signed, retried with bounded backoff during delivery errors, and
 acknowledged only after a 2xx response. Tests cover real monitor cycles,
 CA rotation and invalid reloads, cancellation, retention, transaction
 rollback, persistence across restart, and webhook signature and retry.

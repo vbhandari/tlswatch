@@ -3,8 +3,12 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"encoding/xml"
 	"fmt"
 	"io"
@@ -287,6 +291,21 @@ func TestAuditWritesPostureReport(t *testing.T) {
 	}
 }
 
+func TestAuditReportCannotOverwriteProfile(t *testing.T) {
+	dir := t.TempDir()
+	profilePath := writeProfile(t, dir, "  - name: local\n    address: 127.0.0.1:443\n    server_name: localhost\n")
+	before, err := os.ReadFile(profilePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, _, stderr := runCLI("audit", "-profiles", profilePath, "-report", profilePath)
+	after, readErr := os.ReadFile(profilePath)
+	if code != exitError || readErr != nil || string(after) != string(before) ||
+		!strings.Contains(stderr, "must not overwrite -profiles") {
+		t.Fatalf("audit overwrite guard: exit=%d, stderr=%q, readErr=%v", code, stderr, readErr)
+	}
+}
+
 func TestInspectCommandJSONChecksSeparateKeyWithoutExposingIt(t *testing.T) {
 	ca := testpki.NewCA(t, "inspect CLI CA")
 	leaf := ca.Localhost(time.Time{})
@@ -312,6 +331,99 @@ func TestInspectCommandJSONChecksSeparateKeyWithoutExposingIt(t *testing.T) {
 	code, stdout, stderr = runCLI("inspect", "-key", wrongKeyPath, certPath)
 	if code != exitPolicy || !strings.Contains(stdout, "key pair match: no") || stderr != "" {
 		t.Fatalf("mismatched inspect exit=%d, stdout=%q, stderr=%q", code, stdout, stderr)
+	}
+}
+
+func TestWriteInspectionSummaryOmitsEmptyCurveParentheses(t *testing.T) {
+	doc := artifact.Document{
+		Valid: true, ArtifactType: "certificate",
+		Certificates: []artifact.Certificate{{
+			PublicKeyAlgorithm: "RSA", PublicKeyBits: 2048,
+		}},
+	}
+	var output bytes.Buffer
+	if err := writeInspectionSummary(&output, "artifact.pem", doc); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(output.String(), "()") ||
+		!strings.Contains(output.String(), "key: RSA 2048 bits\n") {
+		t.Fatalf("inspection summary contains empty curve formatting:\n%s", output.String())
+	}
+
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{}, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	csrPath := testpki.WriteFile(t, t.TempDir(), "request.pem",
+		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: request}))
+	csr, err := artifact.InspectFile(csrPath, "", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	output.Reset()
+	if err := writeInspectionSummary(&output, csrPath, csr); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(output.String(), "CSR key: Ed25519 256 bits ()") ||
+		!strings.Contains(output.String(), "CSR key: Ed25519 256 bits\n") {
+		t.Fatalf("CSR summary contains empty curve formatting:\n%s", output.String())
+	}
+}
+
+func TestHistoryDriftIncludesReplicaChanges(t *testing.T) {
+	got := historyDrift(&report.Drift{Replicas: []report.ReplicaDrift{{
+		Address: "192.0.2.1",
+		Changes: []report.DriftChange{{Field: report.DriftReplicaRemoved, Previous: "present", Current: "absent"}},
+	}}})
+	if !strings.Contains(got, "192.0.2.1") || !strings.Contains(got, report.DriftReplicaRemoved) {
+		t.Fatalf("history drift = %q", got)
+	}
+}
+
+func TestHistoryShowsReplicaTLSAndDrift(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "history.db")
+	store, err := history.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	run := report.New("profile.yaml", now, []report.Result{{
+		Endpoint: "replicated", Decision: policy.Fail,
+		Observation: probe.Observation{Replicas: []probe.ReplicaObservation{
+			{Address: "127.0.0.1:443", TLS: &probe.TLSState{
+				Version: "1.3", VerifiedChain: []probe.Certificate{{SHA256: "replica-leaf-sha"}},
+			}},
+			{Address: "127.0.0.2:443", TLS: &probe.TLSState{
+				Version: "1.2", VerifiedChain: []probe.Certificate{{SHA256: "another-leaf-sha"}},
+			}},
+		}},
+		Drift: &report.Drift{ComparedWith: now.Add(-time.Minute), Replicas: []report.ReplicaDrift{{
+			Address: "127.0.0.1",
+			Changes: []report.DriftChange{{Field: report.DriftReplicaRemoved, Previous: "present", Current: "absent"}},
+		}}},
+	}})
+	if err := store.Record(&run); err != nil {
+		store.Close()
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	code, stdout, stderr := runCLI("history", "-db", dbPath)
+	for _, want := range []string{
+		"127.0.0.1:443=1.3", "127.0.0.2:443=1.2",
+		"127.0.0.1:443=replica-leaf-sha", "127.0.0.2:443=another-leaf-sha", report.DriftReplicaRemoved,
+	} {
+		if !strings.Contains(stdout, want) {
+			t.Errorf("history output missing %q:\n%s", want, stdout)
+		}
+	}
+	if code != exitPass || stderr != "" || strings.Contains(stdout, "\tFAIL\t\t\t") {
+		t.Fatalf("history exit=%d, stdout=%q, stderr=%q", code, stdout, stderr)
 	}
 }
 
