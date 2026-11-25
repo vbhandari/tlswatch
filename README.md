@@ -1,170 +1,294 @@
 # TLS Watch
 
-TLS Watch is a Go TLS/mTLS posture and regression tool. It makes active
-connections and records observations separately from policy decisions.
-Server authentication is distinct from application behavior and authorization.
-The first target is a native Windows, Linux, and macOS CLI with a reproducible
-Go-generated HTTPS lab, starting with TLS 1.3.
+**TLS Watch** is a cross-platform command-line tool, written in Go, that checks
+the TLS and mTLS posture of your endpoints and catches regressions over time.
 
-**Current checkpoint: M20 (remote mTLS history and posture explorer).**
-The `labcerts` command generates a disposable three-tier lab PKI (root CA,
-intermediate CA, localhost server, client-auth certificate, and URI-only
-SPIFFE server/client SVIDs) plus invalid-chain fixtures, and `labserver` serves
-that material on a loopback HTTPS port.
-The `tlswatch` command strictly validates endpoint YAML profiles (M4), then
-observes each endpoint, applies its policy separately, and writes a versioned
-JSON report (M5). M6 exercises certificate renewal and CA rollover; M7 can
-persist checks locally and report TLS/certificate drift. M8 adds finite,
-cancellable repeated checks. M9 serves stored history through a loopback-only,
-read-only API. M10 records X.509 key anatomy (SPKI hashes, algorithms, key
-usage, path length), adds chain policy rules, and reports key-rotation and
-issuer drift. M11 records ALPN, named groups, session resumption, and phase
-timings; it adds ALPN, cipher-suite, forward-secrecy, and handshake-duration
-policy plus handshake drift. M12 adds `tlswatch audit` for a bounded TLS
-version, CBC cipher, SNI, and session-resumption audit of one explicit
-loopback target. It cannot audit DNS names or remote hosts. M13 adds validated
-OCSP staple and leaf revocation/transparency metadata, optional policy, and
-explicitly opted-in loopback-only OCSP/CRL lookups. M14 adds opt-in TLS checks
-for every resolved DNS address and bounded PostgreSQL, SMTP, and IMAP TLS
-upgrades. M15 adds offline certificate, private-key, and PKCS#10 CSR
-inspection plus report/history diffing. M16 adds exact SPIFFE ID or
-trust-domain verification, URI SAN evidence, DNS-verified SNI overrides, and
-mTLS SVID fixtures. M17 adds hybrid post-quantum readiness and handshake
-budgets. M18 adds opt-in bounded concurrency and JUnit XML, SARIF, and
-OpenMetrics outputs. M19 adds supervised continuous monitoring, retention,
-credential reloads, and signed transition webhooks. M20 adds a separately
-secured remote history listener and embedded read-only explorer.
+It makes real connections, records **what was observed** separately from
+**whether it passed policy**, and produces reports for both people and CI
+systems. It runs natively on Windows, Linux, and macOS.
 
-## Setup
+```mermaid
+flowchart LR
+    P[YAML profile] --> V[validate]
+    V --> O[Observe<br/>TLS handshake, chain,<br/>HTTP request]
+    O --> E[Evaluate<br/>policy rules]
+    E --> R[Reports<br/>JSON · JUnit · SARIF · OpenMetrics]
+    E --> DB[(SQLite history)]
+    DB --> D[Drift and diffs]
+    DB --> H[History API<br/>and explorer]
+    DB --> M[Monitor<br/>signed webhooks]
+```
 
-Install Go using the [official instructions](https://go.dev/doc/install), plus
-Git. The module baseline is **Go 1.27.0**; use the latest stable patch in the
-1.27 series or a newer supported stable release. Check
-[downloads](https://go.dev/dl/) and the
-[support policy](https://go.dev/doc/devel/release#policy) before installing.
-Go supports each major release until two newer major releases exist.
+## Contents
 
-These commands work in PowerShell on Windows and a shell on Linux or macOS:
+- [Features](#features)
+- [Quick start](#quick-start)
+- [Commands](#commands)
+- [Example profile](#example-profile)
+- [Exit codes](#exit-codes)
+- [Outputs](#outputs)
+- [Security model](#security-model)
+- [Documentation](#documentation)
+- [Development](#development)
+- [License](#license)
 
-```text
+## Features
+
+### Connection and identity checks
+
+| Feature | What it does |
+| --- | --- |
+| TLS and mTLS checks | Verifies the server's certificate chain against an explicit CA file and can present a client certificate |
+| HTTP checks | Sends a request over the verified connection and checks the expected status |
+| SPIFFE identity | Verifies an exact SPIFFE ID or trust domain from a URI SAN |
+| DNS fan-out | Optionally checks every IP address a hostname resolves to and flags replicas that disagree |
+| STARTTLS | Upgrades PostgreSQL, SMTP, and IMAP connections before the TLS handshake |
+| Revocation evidence | Validates stapled OCSP responses; OCSP/CRL lookups are opt-in and loopback-only |
+
+### Policy rules
+
+| Area | Examples |
+| --- | --- |
+| Protocol | Minimum TLS version, allowed cipher suites, expected ALPN, forward secrecy |
+| Certificates | Minimum remaining validity, public-key algorithms, minimum RSA size, SPKI pins, sent intermediates |
+| Revocation | Required OCSP staple, forbidden revoked status, minimum embedded SCT count |
+| Performance | Maximum handshake duration and maximum certificate chain size |
+| Post-quantum | Prefer or require hybrid post-quantum key exchange such as `X25519MLKEM768` |
+
+### Change tracking and monitoring
+
+| Feature | What it does |
+| --- | --- |
+| Local history | Stores results in SQLite and reports drift from the last verified observation |
+| Drift detection | Flags certificate renewals, key and issuer rotations, and TLS parameter changes |
+| Report diffs | Compares two report files or two stored runs and highlights regressions |
+| Repeated checks | `watch` runs a fixed number of checks at an interval |
+| Continuous monitoring | `monitor` adds jitter, retention, credential reloads, and signed webhook alerts |
+| History explorer | Read-only API and web explorer, local or behind mTLS |
+
+### Local tools
+
+| Feature | What it does |
+| --- | --- |
+| Posture audit | Probes one loopback target for old TLS versions, CBC ciphers, SNI handling, and session resumption |
+| Offline inspection | Reads certificates, private keys, and CSRs without making network connections |
+| Disposable lab | Generates a throwaway PKI and HTTPS server for safe experimentation |
+
+## Quick start
+
+### Requirements
+
+- [Go](https://go.dev/doc/install) **1.27.0** or newer
+- Git
+
+### 1. Clone and build
+
+```sh
 git clone https://github.com/vbhandari/tlswatch.git
 cd tlswatch
-go version
-go mod edit -json
-```
-
-If you already have a checkout, run the final two commands from its root.
-`go mod edit -json` displays module metadata; it does not run the project.
-Generate disposable lab material and check the implementation from the root:
-
-```text
-go run ./cmd/labcerts
-go test -count=1 -v ./...
 go build ./...
-go vet ./...
 ```
 
-Generation refuses an existing `lab/generated/` directory, even if empty.
-Read the [lab guide](lab/README.md) for output, alternate directories,
-certificate properties, private-key permissions, and safe cleanup. The
-external dependencies include the strict YAML parser `go.yaml.in/yaml/v3`,
-the pure-Go SQLite driver `modernc.org/sqlite`, and the Go OCSP package
-`golang.org/x/crypto/ocsp`, recorded in `go.mod` and `go.sum`.
+These commands work in PowerShell on Windows and in a shell on Linux or macOS.
 
-### Check endpoints
+### 2. Generate the lab and start a test server
 
-Start the lab server in one terminal (Ctrl+C stops it):
-
-```text
+```sh
+go run ./cmd/labcerts
 go run ./cmd/labserver -client-ca lab/generated/ca.pem
 ```
 
-Then, in another terminal:
+`labcerts` writes a disposable root CA, intermediate CA, server and client
+certificates, SPIFFE SVIDs, and invalid-chain fixtures to `lab/generated/`.
+It refuses to overwrite an existing directory. The server runs until you
+press <kbd>Ctrl</kbd>+<kbd>C</kbd>.
 
-```text
+> [!WARNING]
+> Lab keys are for testing only. Never commit them or install the lab CA into
+> your operating system's trust store.
+
+### 3. Check the endpoint
+
+In a second terminal:
+
+```sh
 go run ./cmd/tlswatch validate -profiles examples/lab.yaml
-go run ./cmd/tlswatch check -profiles examples/lab.yaml -report report.json -junit report.xml -sarif report.sarif -metrics metrics.txt -concurrency 4 -db tlswatch.db
-go run ./cmd/tlswatch audit -profiles examples/lab.yaml -report audit.json
-go run ./cmd/tlswatch watch -profiles examples/lab.yaml -runs 3 -interval 1m -db tlswatch.db
-go run ./cmd/tlswatch monitor -profiles examples/lab.yaml -db tlswatch.db -interval 1m -max-runs 1000
+go run ./cmd/tlswatch check -profiles examples/lab.yaml -report report.json -db tlswatch.db
 go run ./cmd/tlswatch history -db tlswatch.db
-go run ./cmd/tlswatch serve-history -db tlswatch.db
 ```
 
-`validate` parses the profile strictly and loads its trust material without
-opening connections. `check` contacts each endpoint. Every endpoint must name
-an explicit `trust.ca_file`; the operating system trust store is not used.
-`-db` is optional; when supplied, it stores the results and adds drift against
-the previous verified observation for that endpoint. `history` reads the
-stored results; `-endpoint` and `-limit` filter them.
-`audit` is deliberately separate from `check`: it makes a fixed set of
-additional TLS handshakes, accepts exactly one endpoint, and only connects to
-a literal loopback IP. Its profile timeout bounds the complete audit. The
-lab's expected findings and the audit report fields are described in the
-[lab guide](lab/README.md#m12-bounded-local-tls-posture-audit).
-`watch` runs its first check immediately, waits the interval after each
-completed run, and stops after the required finite run count. Its defaults
-and limits are documented in the [profile and report reference](docs/profiles.md).
-`monitor` is a separate continuous service with jitter, credential reloads,
-per-profile retention, and optional signed transition alerts; see the
-[monitor guide](docs/profiles.md#continuous-monitoring-m19). For private HTTPS
-webhook receivers, `-webhook-ca-file` adds a PEM CA bundle to system trust roots.
-`serve-history` exposes the existing database read-only on `127.0.0.1:8080`;
-`serve-remote` provides a separate TLS 1.3 mTLS listener. Both offer a
-read-only explorer at `/explorer`; see the
-[history API and security guide](docs/history-api.md).
-Revocation lookups are passive by default; the
-[profile reference](docs/profiles.md#revocation-and-transparency-m13) explains
-the loopback-only opt-in and the limits of unverified SCT counts.
-`-report -` writes JSON to stdout and moves the human summary to stderr. Check
-and watch run sequentially by default; `-concurrency N` enables up to 32
-simultaneous endpoint probes while preserving profile order in reports.
-For `check`, `watch`, and `audit`, exit codes are `0` for all passing results,
-`1` for a policy failure, and `2` for usage or operational errors. `inspect`
-and `diff` use code `1` for invalid artifacts and regressions, respectively.
-See the [profile and report reference](docs/profiles.md).
+See the [lab guide](lab/README.md) for scenarios such as a missing intermediate
+certificate and live certificate rotation.
 
-### Inspect artifacts and compare reports
+## Commands
 
-`inspect` makes no network connections. It accepts PEM or DER certificate
-bundles, supported private keys, and PKCS#10 requests. Use `-key` to compare a
-separate private key with the bundle's first certificate or the CSR; output
-contains public-key metadata and fingerprints only, never private-key bytes.
-Offline inspection checks certificate dates and chain links but does not
-establish trust in a configured root.
+| Command | Purpose | Network access |
+| --- | --- | --- |
+| `validate` | Parse a profile strictly and load its trust material | None |
+| `check` | Observe each endpoint once and evaluate policy | Configured endpoints |
+| `audit` | Run a bounded set of extra handshakes against one target | Loopback IP only |
+| `watch` | Repeat `check` a fixed number of times | Configured endpoints |
+| `monitor` | Check continuously with retention and optional webhooks | Endpoints and webhook |
+| `history` | Print stored results | None |
+| `inspect` | Examine certificate, key, or CSR files | None |
+| `diff` | Compare two reports or two stored runs | None |
+| `serve-history` | Serve history read-only over loopback HTTP | Listens on loopback |
+| `serve-remote` | Serve history read-only over TLS 1.3 with required client certificates | Listens on configured IP |
+
+### Usage
 
 ```text
-go run ./cmd/tlswatch inspect -format json -key lab/generated/server-key.pem lab/generated/server-chain.pem
-go run ./cmd/tlswatch diff before.json after.json
-go run ./cmd/tlswatch diff -db tlswatch.db -from 1 -to 3
+tlswatch validate -profiles FILE
+tlswatch check    -profiles FILE [-report FILE|-] [-junit FILE|-] [-sarif FILE|-] [-metrics FILE|-] [-concurrency N] [-db FILE]
+tlswatch audit    -profiles FILE [-report FILE|-]
+tlswatch watch    -profiles FILE -runs N [-interval D] [-concurrency N] [-db FILE]
+tlswatch monitor  -profiles FILE -db FILE [-interval D] [-jitter F] [-concurrency N] [-max-runs N] [-retain-days N]
+                  [-webhook URL -webhook-secret-file FILE [-webhook-ca-file FILE]]
+tlswatch history  -db FILE [-endpoint NAME] [-limit N]
+tlswatch inspect  [-format human|json] [-key PRIVATE_KEY_FILE] FILE
+tlswatch diff     [-format human|json] BEFORE.json AFTER.json
+tlswatch diff     [-format human|json] -db FILE -from RUN_ID -to RUN_ID
+tlswatch serve-history -db FILE [-listen LOOPBACK-IP:PORT]
+tlswatch serve-remote  -db FILE -host HOST -server-cert FILE -server-key FILE -client-ca FILE [-listen IP:PORT]
 ```
 
-`diff` compares check reports or two SQLite run IDs, reporting pass/fail
-transitions, leaf-certificate rotations, and negotiated TLS changes. Exit code
-`1` indicates a failed inspection or a diff regression; `2` indicates invalid
-input, usage, or an operational error.
+### Common flags
 
-## Learn and review
+| Flag | Applies to | Description |
+| --- | --- | --- |
+| `-profiles FILE` | validate, check, audit, watch, monitor | YAML endpoint profile |
+| `-db FILE` | check, watch, monitor, history, diff, serve-* | SQLite history database |
+| `-report FILE` | check, audit | JSON report; `-` writes to stdout and sends the summary to stderr |
+| `-concurrency N` | check, watch, monitor | Probe up to `N` endpoints at once (1–32, default 1); reports keep profile order |
+| `-interval D` | watch, monitor | Delay between runs, such as `30s` or `1m` |
+| `-format` | inspect, diff | `human` (default) or `json` |
 
-Start with the [milestone guide](docs/README.md),
-[learning notes](docs/learning-notes.md), and the
-[future roadmap](docs/roadmap.md). Each checkpoint ends with a small-diff
-review, runnable evidence once code exists, and teach-back questions before
-advancing.
+### Examples
 
-**M0 through M20 are implemented.** The end-of-project teaching review remains
-in the [learning notes](docs/learning-notes.md).
-Integration tests create their certificates in temporary directories; they do
-not require the manual `lab/generated/` output. Never commit private lab keys
-or install the lab CA into OS trust.
+```sh
+# Write every report format and run up to four probes at once
+tlswatch check -profiles examples/lab.yaml -report report.json -junit report.xml \
+  -sarif report.sarif -metrics metrics.txt -concurrency 4 -db tlswatch.db
 
-GitHub Actions checks formatting, build, vet, and Go tests on Windows,
-Linux, and macOS in [the CI workflow](.github/workflows/ci.yml). Each run
-uploads `go test -json` output and a lab-generated JSON report as workflow
-artifacts. A local check does not imply a remotely executed Actions run.
-Native Go test output and JSON remain primary; check reports can also be
-written as JUnit XML, SARIF, or OpenMetrics.
+# Run three checks one minute apart
+tlswatch watch -profiles examples/lab.yaml -runs 3 -interval 1m -db tlswatch.db
+
+# Monitor continuously and keep the latest 1,000 runs
+tlswatch monitor -profiles examples/lab.yaml -db tlswatch.db -interval 1m -max-runs 1000
+
+# Inspect a certificate chain and confirm that a private key matches it
+tlswatch inspect -format json -key lab/generated/server-key.pem lab/generated/server-chain.pem
+
+# Compare two reports or two stored runs
+tlswatch diff before.json after.json
+tlswatch diff -db tlswatch.db -from 1 -to 3
+
+# Browse history at http://127.0.0.1:8080/explorer
+tlswatch serve-history -db tlswatch.db
+```
+
+Use `go run ./cmd/tlswatch` in place of `tlswatch` to run from a checkout
+without installing.
+
+## Example profile
+
+Profiles are strict YAML: unknown fields are errors. Relative paths are
+resolved from the profile's directory.
+
+```yaml
+version: 1
+endpoints:
+  - name: lab-mtls
+    address: "127.0.0.1:8443"
+    server_name: localhost
+    timeout: 5s
+    trust:
+      ca_file: ../lab/generated/ca.pem      # required; the OS trust store is never used
+    client_certificate:
+      cert_file: ../lab/generated/client-chain.pem
+      key_file: ../lab/generated/client-key.pem
+    http:
+      path: /healthz
+      expect_status: 200
+    policy:
+      min_tls_version: "1.3"
+      min_remaining_validity: 1h
+      require_forward_secrecy: true
+      max_handshake_duration: 2s
+```
+
+The full example is [examples/lab.yaml](examples/lab.yaml), and a SPIFFE
+example is [examples/spiffe.yaml](examples/spiffe.yaml). Every field is
+described in the [profile and report reference](docs/profiles.md).
+
+## Exit codes
+
+| Code | `check`, `watch`, `audit` | `inspect` | `diff` |
+| :---: | --- | --- | --- |
+| `0` | All results passed | Artifacts are valid | No regressions |
+| `1` | A policy check failed | An artifact is invalid | A regression was found |
+| `2` | Usage or operational error | Usage or operational error | Invalid input, usage, or operational error |
+
+## Outputs
+
+| Format | Flag | Typical use |
+| --- | --- | --- |
+| Human summary | *(default)* | Terminal output |
+| JSON | `-report` | Versioned report for automation and `diff` |
+| JUnit XML | `-junit` | CI test result dashboards |
+| SARIF | `-sarif` | Code-scanning tools |
+| OpenMetrics | `-metrics` | Metrics collectors such as Prometheus |
+| SQLite | `-db` | History, drift detection, and the explorer |
+
+## Security model
+
+| Principle | Behavior |
+| --- | --- |
+| Explicit trust | Each endpoint names its own CA file; the OS trust store is not used for checks |
+| Observation vs. policy | Raw evidence is recorded separately from pass/fail decisions |
+| Authentication vs. authorization | A verified TLS identity does not imply application access |
+| Bounded active probing | `audit` and network revocation lookups only contact literal loopback IPs |
+| Read-only history | `serve-history` binds to loopback; `serve-remote` requires TLS 1.3 and client certificates |
+| Signed alerts | Webhooks are HMAC-SHA256 signed and delivered at least once |
+| No private key output | `inspect` reports public metadata and fingerprints only |
+
+## Documentation
+
+| Guide | Contents |
+| --- | --- |
+| [Profile and report reference](docs/profiles.md) | Profile fields, policy rules, reports, drift, and monitoring |
+| [History API and explorer](docs/history-api.md) | API routes, explorer, and remote mTLS setup |
+| [Lab guide](lab/README.md) | Lab PKI, test server, and hands-on scenarios |
+| [Learning notes](docs/learning-notes.md) | TLS concepts behind each feature |
+| [Development history](docs/README.md) | Milestone-by-milestone build log |
+| [Roadmap](docs/roadmap.md) | Planned and completed work |
+
+## Development
+
+Generate lab material, then run the same checks as CI:
+
+```sh
+go run ./cmd/labcerts
+go test -count=1 ./...
+go vet ./...
+gofmt -l .
+```
+
+Integration tests create their own certificates in temporary directories and
+do not need `lab/generated/`.
+
+[GitHub Actions](.github/workflows/ci.yml) checks formatting, build, vet, and
+tests on Windows, Linux, and macOS, with the race detector on Linux and macOS.
+Each run uploads `go test -json` output and a sample lab report as artifacts.
+
+Dependencies:
+
+| Module | Purpose |
+| --- | --- |
+| `go.yaml.in/yaml/v3` | Strict YAML profile parsing |
+| `modernc.org/sqlite` | Pure-Go SQLite for history |
+| `golang.org/x/crypto/ocsp` | OCSP response parsing |
 
 ## License
 
-[MIT](LICENSE).
+[MIT](LICENSE)
