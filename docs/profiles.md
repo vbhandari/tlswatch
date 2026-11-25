@@ -352,7 +352,7 @@ Comparing the certificate and SPKI hashes distinguishes a renewal that reused
 the private key (only the certificate changes) from a key rotation (both
 change). The SPKI and issuer fields are compared only when both observations
 recorded them, so a database created before M10 never reports false drift.
-Opening an older database with `-db` migrates it to history schema 3 in a
+Opening an older database with `-db` migrates it to history schema 4 in a
 single transaction; `serve-history` reads supported older versions without
 migrating. Observations recorded before M11 omit `did_resume` because that
 evidence was not collected. Failed checks are retained but do not reset that
@@ -383,6 +383,64 @@ during an interval stops before the next cycle. Ctrl+C during a cycle cancels
 the probe contexts; canceled endpoint observations are recorded for that
 cycle, then the watch exits. A finite run count and bounded interval prevent
 an accidentally unbounded process.
+
+## Continuous monitoring (M19)
+
+`monitor` is a separate, unbounded foreground process intended for a
+supervisor. It requires a profile and SQLite database; `watch` remains finite.
+
+```text
+tlswatch monitor -profiles examples/lab.yaml -db tlswatch.db -interval 1m -jitter 0.1 -max-runs 1000 -retain-days 30
+tlswatch monitor -profiles examples/lab.yaml -db tlswatch.db -webhook https://alerts.example.org/tls -webhook-secret-file /private/tlswatch-webhook.key
+```
+
+The first cycle runs immediately; subsequent cycles wait `interval` after the
+previous cycle and delivery complete, multiplied by a random factor in
+`[1-jitter, 1+jitter]`. Interval is 1s–1h, jitter is 0–0.5 (default 0.1),
+and `-concurrency` is 1–32 (default 1). Cycles never overlap. Policy failures
+are recorded and do not stop the service. Ctrl+C and Unix SIGTERM stop it;
+an interrupted cycle is discarded, so cancellation cannot create a false
+transition. A graceful stop returns 0; operational or delivery errors return 2.
+
+The profile, CA bundle, client certificates, and webhook secret are reloaded
+between cycles on all platforms. Unix SIGHUP also requests a reload while
+waiting, or after the current cycle. Windows has no SIGHUP; its next-cycle
+reload provides rotation support. Reload is all-or-nothing: a failure is
+reported on stderr and the last working configuration remains in use.
+Reloading recreates prepared TLS targets and clears their session caches.
+
+`-max-runs` defaults to 1000 (range 1–1000000); `-retain-days` defaults to 0
+(disabled, maximum 36500 days). After each completed cycle, pruning deletes
+older runs and their endpoint checks for this exact profile path only; the
+current run is retained. If both limits are set, both apply. Pruning can
+remove old drift baselines, does not shrink the SQLite file automatically,
+and does not delete other profiles or undelivered webhook events. Use one
+monitor per profile/database pair.
+
+The optional webhook requires both `-webhook` and `-webhook-secret-file`.
+Only HTTPS is accepted, except HTTP to a literal loopback IP for local labs.
+HTTPS uses the platform's standard TLS trust; redirects are not followed.
+The secret file must contain 16–65536 raw bytes (including any newline); keep
+it private and do not commit it. The POST body is versioned JSON containing an
+event ID, timestamp, profile, endpoint, prior/current decisions, event types,
+and optional drift. `X-TLSWatch-Event-ID` repeats the ID.
+`X-TLSWatch-Signature` is `sha256=` followed by lowercase hex HMAC-SHA256 of
+the exact request body with the secret file bytes as key. Receivers should
+verify the signature in constant time and deduplicate by event ID.
+
+The first observation establishes a baseline without an alert. Later checks
+emit one event when the decision changes or new evidence drift occurs (both
+types can appear in the same event). Results, events, and pruning commit in
+one SQLite transaction. Delivery is ordered and **at least once**: a 2xx
+response acknowledges an event; network errors, timeouts, redirects, and
+non-2xx responses leave it pending and stop the process with exit 2. A
+supervisor can restart it; pending events are delivered before new checks.
+A crash after delivery but before acknowledgement may cause a duplicate.
+Pending events are bound to their original URL; changing or removing the
+webhook while events are pending fails explicitly. Retries use the currently
+configured secret, so coordinate key rotation with the receiver. Do not rely
+on retention as an alert-delivery mechanism or expose the webhook secret in
+command-line arguments.
 
 The loopback-only history API is documented separately in the
 [history API guide](history-api.md) and its [OpenAPI specification](openapi.yaml).

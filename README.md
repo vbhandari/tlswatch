@@ -6,7 +6,7 @@ Server authentication is distinct from application behavior and authorization.
 The first target is a native Windows, Linux, and macOS CLI with a reproducible
 Go-generated HTTPS lab, starting with TLS 1.3.
 
-**Current checkpoint: M18 (bounded concurrent checks and CI report formats).**
+**Current checkpoint: M19 (continuous monitoring and transition alerts).**
 The `labcerts` command generates a disposable three-tier lab PKI (root CA,
 intermediate CA, localhost server, client-auth certificate, and URI-only
 SPIFFE server/client SVIDs) plus invalid-chain fixtures, and `labserver` serves
@@ -30,8 +30,9 @@ upgrades. M15 adds offline certificate, private-key, and PKCS#10 CSR
 inspection plus report/history diffing. M16 adds exact SPIFFE ID or
 trust-domain verification, URI SAN evidence, DNS-verified SNI overrides, and
 mTLS SVID fixtures. M18 adds opt-in bounded concurrency and JUnit XML, SARIF,
-and OpenMetrics outputs. M17 post-quantum support and M19–M20 monitoring and
-remote API work remain on the roadmap.
+and OpenMetrics outputs. M19 adds supervised continuous monitoring, retention,
+credential reloads, and signed transition webhooks. M17 post-quantum support
+and M20 remote API work remain on the roadmap.
 
 ## Setup
 
@@ -84,6 +85,7 @@ go run ./cmd/tlswatch validate -profiles examples/lab.yaml
 go run ./cmd/tlswatch check -profiles examples/lab.yaml -report report.json -junit report.xml -sarif report.sarif -metrics metrics.txt -concurrency 4 -db tlswatch.db
 go run ./cmd/tlswatch audit -profiles examples/lab.yaml -report audit.json
 go run ./cmd/tlswatch watch -profiles examples/lab.yaml -runs 3 -interval 1m -db tlswatch.db
+go run ./cmd/tlswatch monitor -profiles examples/lab.yaml -db tlswatch.db -interval 1m -max-runs 1000
 go run ./cmd/tlswatch history -db tlswatch.db
 go run ./cmd/tlswatch serve-history -db tlswatch.db
 ```
@@ -102,6 +104,9 @@ lab's expected findings and the audit report fields are described in the
 `watch` runs its first check immediately, waits the interval after each
 completed run, and stops after the required finite run count. Its defaults
 and limits are documented in the [profile and report reference](docs/profiles.md).
+`monitor` is a separate continuous service with jitter, credential reloads,
+per-profile retention, and optional signed transition alerts; see the
+[monitor guide](docs/profiles.md#continuous-monitoring-m19).
 `serve-history` exposes the existing database read-only on `127.0.0.1:8080`;
 see the [history API contract](docs/history-api.md).
 Revocation lookups are passive by default; the
@@ -143,7 +148,7 @@ Start with the [milestone guide](docs/README.md),
 review, runnable evidence once code exists, and teach-back questions before
 advancing.
 
-**M0 to M16 and M18 are implemented; M17 remains on the roadmap.** The deferred end-of-project
+**M0 to M16 and M18–M19 are implemented; M17 remains on the roadmap.** The deferred end-of-project
 teaching review in the [learning notes](docs/learning-notes.md).
 Integration tests create their certificates in temporary directories; they do
 not require the manual `lab/generated/` output. Never commit private lab keys

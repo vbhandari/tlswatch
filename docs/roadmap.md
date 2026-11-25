@@ -231,6 +231,8 @@ To defend against "harvest now, decrypt later" adversaries, modern TLS stacks (i
 
 ### M19: Continuous monitoring scheduler, retention, and transition alerts
 
+**Status: implemented.** See the [monitor guide](profiles.md#continuous-monitoring-m19) and [M19 evidence](README.md#m19-evidence).
+
 #### What to build
 - **Daemon/service mode (`tlswatch monitor`):**
   - Separate from bounded `watch` (which remains strictly finite for CLI scripting), add an explicit `monitor` subcommand designed for supervised background execution (`systemd`, Windows Service, Kubernetes Deployment).

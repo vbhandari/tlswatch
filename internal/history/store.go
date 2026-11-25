@@ -25,7 +25,7 @@ import (
 )
 
 const (
-	schemaVersion = 3
+	schemaVersion = 4
 	// minReadVersion is the oldest schema the read-only API can query.
 	minReadVersion = 1
 	maxLimit       = 1000
@@ -238,11 +238,24 @@ var migrations = [][]string{
 		`ALTER TABLE endpoint_checks ADD COLUMN alpn TEXT`,
 		`ALTER TABLE endpoint_checks ADD COLUMN key_exchange_group TEXT`,
 	},
+	{
+		`CREATE TABLE monitor_outbox (
+			id INTEGER PRIMARY KEY,
+			event_id TEXT NOT NULL UNIQUE,
+			sink_id TEXT NOT NULL,
+			profile TEXT NOT NULL,
+			payload BLOB NOT NULL
+		)`,
+	},
 }
 
 // Record adds a complete check run atomically and attaches drift against each
 // endpoint's previous verified TLS observation.
 func (s *Store) Record(run *report.Report) error {
+	return s.record(run, nil)
+}
+
+func (s *Store) record(run *report.Report, monitor *MonitorOptions) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return fmt.Errorf("begin history record: %w", err)
@@ -263,6 +276,17 @@ func (s *Store) Record(run *report.Report) error {
 
 	for i := range run.Results {
 		result := &run.Results[i]
+		var previous policy.Status
+		if monitor != nil && monitor.Notify {
+			err := tx.QueryRow(`SELECT e.decision FROM endpoint_checks e
+				JOIN check_runs r ON r.id = e.run_id
+				WHERE r.profile = ? AND e.endpoint = ? AND e.address = ? AND e.server_name = ?
+				ORDER BY e.id DESC LIMIT 1`, run.Profile, result.Endpoint,
+				result.Observation.Address, result.Observation.ServerName).Scan(&previous)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return fmt.Errorf("read previous decision for %s: %w", result.Endpoint, err)
+			}
+		}
 		ev := verifiedEvidence(result.Observation)
 		if ev.version != "" && ev.leaf != "" {
 			if err := comparePrevious(tx, result, ev); err != nil {
@@ -272,6 +296,11 @@ func (s *Store) Record(run *report.Report) error {
 		if len(result.Observation.Replicas) > 0 {
 			if err := compareReplicaPrevious(tx, result); err != nil {
 				return fmt.Errorf("compare endpoint %s replica history: %w", result.Endpoint, err)
+			}
+		}
+		if monitor != nil && monitor.Notify {
+			if err := enqueueTransition(tx, run, result, previous, monitor.SinkID); err != nil {
+				return fmt.Errorf("enqueue endpoint %s transition: %w", result.Endpoint, err)
 			}
 		}
 		encoded, err := json.Marshal(result)
@@ -299,6 +328,11 @@ func (s *Store) Record(run *report.Report) error {
 			run.Summary.Passed++
 		} else {
 			run.Summary.Failed++
+		}
+	}
+	if monitor != nil {
+		if err := pruneRuns(tx, runID, run.Profile, *monitor); err != nil {
+			return err
 		}
 	}
 	if err := tx.Commit(); err != nil {

@@ -50,6 +50,7 @@ const usage = `Usage:
   tlswatch check    -profiles FILE [-report FILE|-] [-junit FILE|-] [-sarif FILE|-] [-metrics FILE|-] [-concurrency N] [-db FILE]
   tlswatch audit    -profiles FILE [-report FILE|-]
   tlswatch watch    -profiles FILE -runs N [-interval D] [-concurrency N] [-db FILE]
+  tlswatch monitor  -profiles FILE -db FILE [-interval D] [-jitter F] [-max-runs N] [-retain-days N] [-webhook URL -webhook-secret-file FILE]
   tlswatch history  -db FILE [-endpoint NAME] [-limit N]
   tlswatch inspect  [-format human|json] [-key PRIVATE_KEY_FILE] FILE
   tlswatch diff     [-format human|json] BEFORE.json AFTER.json
@@ -60,6 +61,7 @@ validate  strictly parse a profile and load its trust material; no network use
 check     observe endpoints with bounded concurrency, apply policy, and write reports/history
 audit     run bounded TLS posture probes against one literal loopback target only
 watch     repeat checks a bounded number of times, waiting between completed runs
+monitor   continuously check, retain history, and optionally send signed transitions
 history   display recent stored checks and certificate/TLS drift
 inspect   inspect a certificate bundle, private key, or PKCS#10 request offline
 diff      compare check reports or two SQLite history runs
@@ -70,7 +72,7 @@ Exit codes: 0 success/no regressions, 1 policy failure or regression,
 `
 
 func main() {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, stop := signal.NotifyContext(context.Background(), terminationSignals()...)
 	code := run(ctx, os.Args[1:], os.Stdout, os.Stderr)
 	stop()
 	os.Exit(code)
@@ -92,6 +94,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		code, err = auditCommand(ctx, args[1:], stdout, stderr)
 	case "watch":
 		code, err = watch(ctx, args[1:], stdout, stderr)
+	case "monitor":
+		reload, stopReload := reloadSignals()
+		code, err = monitorCommand(ctx, args[1:], stdout, stderr, reload)
+		stopReload()
 	case "history":
 		err = showHistory(args[1:], stdout, stderr)
 	case "inspect":
@@ -292,17 +298,10 @@ func executeCheck(ctx context.Context, profilePath string, targets []*probe.Targ
 	if options.writesStdout() {
 		summary = stderr
 	}
-	results, err := runner.Map(ctx, targets, options.Concurrency, func(ctx context.Context, t *probe.Target) report.Result {
-		obs := probe.Run(ctx, t, nil)
-		res := policy.Evaluate(t.Endpoint, obs, time.Now())
-		return report.Result{
-			Endpoint: t.Endpoint.Name, Decision: res.Decision, Findings: res.Findings, Observation: obs,
-		}
-	})
+	rep, err := collectCheck(ctx, profilePath, targets, options.Concurrency)
 	if err != nil {
-		return exitError, fmt.Errorf("run checks: %w", err)
+		return exitError, err
 	}
-	rep := report.New(profilePath, time.Now(), results)
 	if store != nil {
 		if err := store.Record(&rep); err != nil {
 			return exitError, err
@@ -367,6 +366,20 @@ func executeCheck(ctx context.Context, profilePath string, targets []*probe.Targ
 		return exitPolicy, nil
 	}
 	return exitPass, nil
+}
+
+func collectCheck(ctx context.Context, profilePath string, targets []*probe.Target, concurrency int) (report.Report, error) {
+	results, err := runner.Map(ctx, targets, concurrency, func(ctx context.Context, t *probe.Target) report.Result {
+		obs := probe.Run(ctx, t, nil)
+		res := policy.Evaluate(t.Endpoint, obs, time.Now())
+		return report.Result{
+			Endpoint: t.Endpoint.Name, Decision: res.Decision, Findings: res.Findings, Observation: obs,
+		}
+	})
+	if err != nil {
+		return report.Report{}, fmt.Errorf("run checks: %w", err)
+	}
+	return report.New(profilePath, time.Now(), results), nil
 }
 
 func auditCommand(ctx context.Context, args []string, stdout, stderr io.Writer) (int, error) {

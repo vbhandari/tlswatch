@@ -626,4 +626,35 @@ report schema.
 6. Why do the new report formats not require a JSON schema-version increment?
 
 **Review gate:** inspect concurrency and serializer tests before approving
-M19. M17 remains planned; the deferred end-of-project teaching review remains.
+the next milestone. M17 remains planned; the deferred end-of-project teaching
+review remains.
+
+## M19: continuous monitoring and transition alerts
+
+`monitor` is unbounded, unlike finite `watch`. It checks immediately and
+waits a jittered interval after each completed cycle, so cycles do not overlap.
+It reloads profile and credential files between cycles; Unix SIGHUP requests a
+reload without waiting for the timer. Failed reloads are reported while the
+last working targets remain active. Interrupted cycles do not become history.
+
+History schema 4 stores pending webhook events independently of retained runs.
+The history run, transition detection, outbox inserts, and per-profile
+retention commit together. The first observation is a baseline; only a later
+decision transition or new drift queues an event. Webhook delivery signs the
+exact JSON bytes with HMAC-SHA256 and uses stable event IDs. Failures leave
+events pending and stop the process so a supervisor can restart it.
+Delivery is at least once, so receivers must verify signatures and deduplicate.
+Retention can remove older drift baselines and does not compact the database.
+
+### M19 teach-back
+
+1. Why should finite `watch` remain distinct from supervised `monitor`?
+2. How do jitter and non-overlapping cycles affect a fleet of monitors?
+3. Why is a failed credential reload not allowed to replace a working target?
+4. Why must the run, transition event, and retention be transactional?
+5. Why can a signed event still be delivered twice, and how should a receiver
+   prevent replay from becoming duplicate work?
+6. What happens to monitoring when a webhook remains unavailable?
+
+**Review gate:** review the outbox, retention, rotation, and delivery tests
+before approving M20. M17 and the end-of-project teaching review remain.

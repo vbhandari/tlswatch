@@ -14,9 +14,9 @@ evidence, timing, and policy, M12 adds a bounded loopback-only TLS posture
 audit, M13 adds revocation and transparency evidence, M14 adds DNS fan-out
 and STARTTLS, and M15 adds offline artifact inspection and report diffing.**
 M16 adds SPIFFE workload identity. M18 adds bounded concurrent checks and
-JUnit XML, SARIF, and OpenMetrics reports. M0 foundations are retained. M17
-post-quantum support, remote API access, and an always-on monitoring service
-remain on the roadmap.
+JUnit XML, SARIF, and OpenMetrics reports. M19 adds supervised continuous
+monitoring and transition webhooks. M0 foundations are retained. M17
+post-quantum support and remote API access remain on the roadmap.
 See the root [README](../README.md#setup) for cross-platform setup and module
 inspection commands. Go 1.27.0 is the baseline; install its latest stable patch
 or a newer supported stable release.
@@ -28,7 +28,7 @@ reproducible Go-generated HTTPS/TLS 1.3 lab; profiles can also allow TLS 1.2.
 
 ## Release checkpoints
 
-M0 through M16 and M18 are implemented; M17 remains planned.
+M0 through M16 and M18–M19 are implemented; M17 remains planned.
 
 | Release | Small checkpoints |
 | --- | --- |
@@ -39,17 +39,17 @@ M0 through M16 and M18 are implemented; M17 remains planned.
 | v0.5 | **M10:** multi-tier PKI chains, X.509 key anatomy, and `labserver`. **M11:** ALPN, named groups, session resumption, phase timings, and handshake policy. **M12:** bounded multi-handshake audit (loopback only). |
 | v0.6 | **M13:** OCSP, CRL metadata, and Certificate Transparency. **M14:** multi-IP DNS and STARTTLS adapters. **M15:** offline certificate/CSR inspection and report diffing. |
 | v0.7 | **M16:** SPIFFE / X.509-SVID URI SANs, workload identity policy, and mTLS lab credentials. |
-| v0.8 | **M18:** bounded concurrent checks and JUnit XML / SARIF / OpenMetrics outputs. |
+| v0.8 | **M18:** bounded concurrent checks and JUnit XML / SARIF / OpenMetrics outputs. **M19:** continuous monitoring, retention, and transition alerts. |
 
 Post-quantum testing and later fleet/service work remain optional future work;
-see the [future roadmap](roadmap.md) for planned M17, M19, and M20 directions. This
+see the [future roadmap](roadmap.md) for planned M17 and M20 directions. This
 roadmap does not authorize starting the next milestone.
 
 At every checkpoint, review the small diff, inspect runnable evidence once code
 exists, and answer the teach-back questions in [learning notes](learning-notes.md).
 Pause for review before advancing; each approval applies only to the next small
 checkpoint. M0 evidence was module/documentation inspection; M1 through M16
-and M18 have runnable tests.
+and M18–M19 have runnable tests.
 
 ## Testing and CI
 
@@ -338,5 +338,20 @@ workers, deterministic result ordering, cancellation propagation, XML
 escaping, SARIF failure selection, metrics labels and replica evidence, and
 CLI output and validation.
 
-**M0 to M16 and M18 are implemented; M17 remains planned.** The deferred
+## M19 evidence
+
+The `monitor` command continuously checks a profile without changing finite
+`watch`. Jitter spreads cycles; profile, CA, client credentials, and webhook
+secrets reload between cycles, with SIGHUP support on Unix and last-good
+configuration retained on errors. Interrupted cycles are not committed.
+
+History schema 4 adds a durable notification outbox. State transitions,
+new drift, and per-profile retention are committed with their run. Events
+are HMAC-SHA256 signed, retried on restart after delivery errors, and
+acknowledged only after a 2xx response. Tests cover real monitor cycles,
+CA rotation and invalid reloads, cancellation, retention, transaction
+rollback, persistence across restart, and webhook signature and retry.
+See the [monitor guide](profiles.md#continuous-monitoring-m19).
+
+**M0 to M16 and M18–M19 are implemented; M17 remains planned.** The deferred
 project teaching review is recorded in [learning notes](learning-notes.md).

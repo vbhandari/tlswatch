@@ -1,4 +1,4 @@
-# Disposable certificate lab (M1 through M16 and M18)
+# Disposable certificate lab (M1 through M16 and M18–M19)
 
 M1 implements **certificate generation only**, using Go's standard library.
 M2a adds a test-only HTTPS server and verified request using the generated
@@ -13,7 +13,8 @@ M12 adds a bounded active audit restricted to a literal loopback IP;
 the lab's `ca.pem`, `client-chain.pem`, and `client-key.pem` are referenced by
 [`examples/lab.yaml`](../examples/lab.yaml). See the M2a through M12 sections
 below. M16 adds URI-only SPIFFE SVIDs and an mTLS profile example.
-M18 adds concurrent checking and CI report exporters.
+M18 adds concurrent checking and CI report exporters; M19 adds supervised
+monitoring and signed transition notifications.
 
 ## Generate
 
@@ -503,4 +504,24 @@ evidence. Each output file is written atomically. Focused tests run with:
 
 ```text
 go test -count=1 -v ./internal/runner ./internal/report ./cmd/tlswatch
+```
+
+## M19: continuous monitoring
+
+With the lab server running, start a foreground monitor:
+
+```text
+go run ./cmd/tlswatch monitor -profiles examples/lab.yaml -db tlswatch.db -interval 1m -max-runs 100 -retain-days 7
+```
+
+Ctrl+C stops it; on Unix a supervisor can also use SIGTERM to stop and SIGHUP
+to reload files. Every platform reloads files between cycles. Unlike `watch`,
+this command keeps running until stopped or an operational error occurs.
+The [monitor guide](../docs/profiles.md#continuous-monitoring-m19) explains
+jitter, retention, the optional signed webhook, retries, and secret handling.
+
+The focused tests use disposable local TLS and HTTP servers:
+
+```text
+go test -count=1 -v ./internal/history ./internal/monitor ./cmd/tlswatch -run 'TestMonitor|TestWebhook'
 ```
