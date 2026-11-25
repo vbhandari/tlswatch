@@ -155,8 +155,9 @@ Configured policy is evaluated for every replica; any failure fails the
 endpoint. `replica_consistency` also fails when verified chain fingerprints or
 negotiated TLS parameters differ across replicas. When `-db` is enabled,
 per-IP certificate and TLS drift, plus replica additions/removals, are
-compared with the previous run and fail the finding if changed. Enabling
-fan-out for the first time therefore reports newly observed IPs as additions.
+compared with previous verified replica evidence and fail the finding if
+changed. Enabling fan-out for the first time establishes a clean replica
+baseline without reporting IP additions against earlier non-replica runs.
 
 `starttls` selects one cleartext upgrade: `postgres` sends the PostgreSQL
 8-byte `SSLRequest`, `smtp` requires a 220 greeting, performs EHLO and requires
@@ -390,7 +391,7 @@ Comparing the certificate and SPKI hashes distinguishes a renewal that reused
 the private key (only the certificate changes) from a key rotation (both
 change). The SPKI and issuer fields are compared only when both observations
 recorded them, so a database created before M10 never reports false drift.
-Opening an older database with `-db` migrates it to history schema 4 in a
+Opening an older database with `-db` migrates it to history schema 5 in a
 single transaction; `serve-history` reads supported older versions without
 migrating. Observations recorded before M11 omit `did_resume` because that
 evidence was not collected. Failed checks are retained but do not reset that
@@ -475,9 +476,10 @@ one SQLite transaction. Delivery is ordered and **at least once**: a 2xx
 response acknowledges an event; network errors, timeouts, redirects, and
 non-2xx responses leave it pending. The error is logged and monitoring
 continues, retrying after exponential backoff of up to one minute at cycle
-boundaries. At most one queued event is delivered per cycle, so an extended
-outage or high event volume can grow the outbox until delivery catches up.
-On startup, the oldest pending event is attempted before the first check.
+boundaries. Up to 32 queued events are delivered per cycle, stopping when the
+outbox is empty or the first delivery fails. Larger backlogs or an extended
+outage can still grow the outbox until delivery catches up.
+On startup, one bounded delivery batch is attempted before the first check.
 A crash after delivery but before acknowledgement may cause a duplicate.
 Pending events are bound to their original URL; changing or removing the
 webhook while events are pending fails explicitly. Retries use the currently

@@ -97,56 +97,97 @@ func TestWebhookSignsRetriesAndAcknowledgesTransitions(t *testing.T) {
 	}
 }
 
-func TestWebhookDeliversOnePendingEventPerCall(t *testing.T) {
-	dir := t.TempDir()
-	secretFile := filepath.Join(dir, "secret")
-	if err := os.WriteFile(secretFile, []byte("a-disposable-test-secret"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	var requests atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		requests.Add(1)
-		w.WriteHeader(http.StatusNoContent)
-	}))
-	defer server.Close()
-	sink, err := NewWebhook(server.URL, secretFile, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	store, err := history.Open(filepath.Join(dir, "history.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
-	at := time.Now()
-	makeRun := func(decision policy.Status) report.Report {
-		return report.New("profile.yaml", at, []report.Result{{
-			Endpoint: "api", Decision: decision,
-			Observation: probe.Observation{Endpoint: "api", Address: "localhost:443", StartedAt: at},
-		}})
-	}
-	options := history.MonitorOptions{MaxRuns: 10, Notify: true, SinkID: sink.SinkID()}
-	for _, decision := range []policy.Status{policy.Pass, policy.Fail, policy.Pass} {
-		run := makeRun(decision)
-		if err := store.RecordMonitor(&run, options); err != nil {
-			t.Fatal(err)
-		}
-		at = at.Add(time.Minute)
-	}
-	for expected := int32(1); expected <= 2; expected++ {
-		if err := sink.DeliverPending(context.Background(), store, "profile.yaml"); err != nil {
-			t.Fatal(err)
-		}
-		if got := requests.Load(); got != expected {
-			t.Fatalf("delivery count = %d, want %d", got, expected)
-		}
-		pending, err := store.PendingMonitorEvent("profile.yaml")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if (expected == 1) != (pending != nil) {
-			t.Fatalf("pending after delivery %d = %+v", expected, pending)
-		}
+func TestWebhookDeliversBoundedBatchAndStopsOnFailure(t *testing.T) {
+	for _, tt := range []struct {
+		name                 string
+		events               int
+		failAt, first, total int32
+	}{
+		{"bounded healthy batch", 35, 0, 32, 35},
+		{"first delivery failure", 3, 2, 2, 4},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			secretFile := filepath.Join(dir, "secret")
+			if err := os.WriteFile(secretFile, []byte("a-disposable-test-secret"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			var requests, failAt atomic.Int32
+			failAt.Store(tt.failAt)
+			ids := make(chan string, 40)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				ids <- r.Header.Get("X-TLSWatch-Event-ID")
+				if requests.Add(1) == failAt.Load() {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			defer server.Close()
+			sink, err := NewWebhook(server.URL, secretFile, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer sink.CloseIdleConnections()
+			store, err := history.Open(filepath.Join(dir, "history.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			at := time.Now()
+			options := history.MonitorOptions{MaxRuns: 10, Notify: true, SinkID: sink.SinkID()}
+			for i := 0; i <= tt.events; i++ {
+				decision := policy.Pass
+				if i%2 != 0 {
+					decision = policy.Fail
+				}
+				run := report.New("profile.yaml", at, []report.Result{{
+					Endpoint: "api", Decision: decision,
+					Observation: probe.Observation{Endpoint: "api", Address: "localhost:443", StartedAt: at},
+				}})
+				if err := store.RecordMonitor(&run, options); err != nil {
+					t.Fatal(err)
+				}
+				at = at.Add(time.Minute)
+			}
+			err = sink.DeliverPending(context.Background(), store, "profile.yaml")
+			if (err != nil) != (tt.failAt != 0) {
+				t.Fatalf("first delivery error = %v", err)
+			}
+			if got := requests.Load(); got != tt.first {
+				t.Fatalf("first batch requests = %d, want %d", got, tt.first)
+			}
+			pending, err := store.PendingMonitorEvent("profile.yaml")
+			if err != nil || pending == nil {
+				t.Fatalf("remaining pending event = %+v, error = %v", pending, err)
+			}
+			var lastID string
+			for i := int32(0); i < tt.first; i++ {
+				lastID = <-ids
+			}
+			if tt.failAt != 0 && pending.ID != lastID {
+				t.Fatalf("failed event was not retained: pending=%s failed=%s", pending.ID, lastID)
+			}
+			failAt.Store(0)
+			if err := sink.DeliverPending(context.Background(), store, "profile.yaml"); err != nil {
+				t.Fatal(err)
+			}
+			if got := requests.Load(); got != tt.total {
+				t.Fatalf("total delivery count = %d, want %d", got, tt.total)
+			}
+			if firstRetryID := <-ids; tt.failAt != 0 && firstRetryID != pending.ID {
+				t.Fatalf("retry skipped failed event: got %s, want %s", firstRetryID, pending.ID)
+			}
+			if pending, err := store.PendingMonitorEvent("profile.yaml"); err != nil || pending != nil {
+				t.Fatalf("outbox not drained: %+v, %v", pending, err)
+			}
+			if err := sink.DeliverPending(context.Background(), store, "profile.yaml"); err != nil {
+				t.Fatal(err)
+			}
+			if got := requests.Load(); got != tt.total {
+				t.Fatalf("empty outbox caused extra requests: got %d, want %d", got, tt.total)
+			}
+		})
 	}
 }
 

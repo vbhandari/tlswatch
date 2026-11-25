@@ -11,7 +11,7 @@ By default, the server listens on `127.0.0.1:8080`. Use `-listen` to select
 another port or the IPv6 loopback address, for example
 `[::1]:8080`. The listen host must be a literal loopback IP; hostnames,
 wildcards, and non-loopback addresses are rejected. The database must already
-exist and use a supported TLS Watch schema (history schema 1 through 4). The
+exist and use a supported TLS Watch schema (history schema 1 through 5). The
 server opens it in SQLite read-only mode and does not create, migrate, or write it.
 Records written before M10 lack certificate anatomy fields such as
 `spki_sha256`; those fields are simply absent from their observations.

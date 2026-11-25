@@ -658,7 +658,8 @@ retention commit together. The first observation is a baseline; only a later
 decision transition or new drift queues an event. Webhook delivery signs the
 exact JSON bytes with HMAC-SHA256 and uses stable event IDs. Failures leave
 events pending; monitoring continues and retries delivery with bounded backoff.
-Only one queued event is attempted per cycle, so outages can grow the outbox.
+Up to 32 queued events are attempted per cycle, stopping on the first failure,
+so outages can still grow the outbox.
 Delivery is at least once, so receivers must verify signatures and deduplicate.
 Retention can remove older drift baselines and does not compact the database.
 

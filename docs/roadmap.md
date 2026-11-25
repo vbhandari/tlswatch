@@ -306,7 +306,7 @@ All packages currently build cleanly, pass `gofmt` and `go vet ./...`, and pass 
 - [x] **`tlswatch audit` behavior with SPIFFE (`M16`), STARTTLS (`M14`), and `-report` path safety (`M12`)** — [`internal/audit/audit.go`](../internal/audit/audit.go), [`cmd/tlswatch/main.go`](../cmd/tlswatch/main.go):
   - Either support or explicitly reject URI-only SPIFFE (`server_name == ""`) and `starttls` profiles in `audit.ValidateTarget` instead of failing baseline as `inconclusive`.
   - Fix `ServerNameSent` in `handshakeWithCiphers` (`serverName != "" && net.ParseIP(serverName) == nil`).
-  - Guard `audit -report` from overwriting `-profiles` (matching `validateCheckOutputPaths` in `check`).
+  - Guard `audit -report` from overwriting `-profiles` (using shared output-path validation with `check`).
 - [x] **`tlswatch diff` key/issuer rotation fields and `resolve: all` transition (`M10` / `M15`)** — [`internal/reportdiff/diff.go`](../internal/reportdiff/diff.go):
   - Report `leaf_spki_sha256`, `issuer_sha256`, and `key_exchange_class` shifts in `compareTLS` so `diff` distinguishes key reuse from key/issuer rotation.
   - Avoid emitting a spurious `replica_removed` with empty `Address: ""` when comparing snapshots before and after enabling `resolve: all`.

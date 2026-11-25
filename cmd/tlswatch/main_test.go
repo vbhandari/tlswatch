@@ -301,7 +301,7 @@ func TestAuditReportCannotOverwriteProfile(t *testing.T) {
 	code, _, stderr := runCLI("audit", "-profiles", profilePath, "-report", profilePath)
 	after, readErr := os.ReadFile(profilePath)
 	if code != exitError || readErr != nil || string(after) != string(before) ||
-		!strings.Contains(stderr, "must not overwrite -profiles") {
+		!strings.Contains(stderr, "audit: -report output must not overwrite -profiles") {
 		t.Fatalf("audit overwrite guard: exit=%d, stderr=%q, readErr=%v", code, stderr, readErr)
 	}
 }
@@ -466,12 +466,16 @@ func TestDiffCommandReportsRotationWithoutFailingGate(t *testing.T) {
 	afterPath := filepath.Join(dir, "after.json")
 	before := report.New("profile.yaml", time.Now(), []report.Result{{
 		Endpoint: "api", Decision: policy.Pass, Observation: probe.Observation{
-			Endpoint: "api", TLS: &probe.TLSState{Version: "1.3", VerifiedChain: []probe.Certificate{{SHA256: "leaf-a"}}},
+			Endpoint: "api", TLS: &probe.TLSState{Version: "1.3", VerifiedChain: []probe.Certificate{
+				{SHA256: "leaf-a", SPKISHA256: "spki-a"}, {SHA256: "issuer-a"},
+			}},
 		},
 	}})
 	after := report.New("profile.yaml", time.Now(), []report.Result{{
 		Endpoint: "api", Decision: policy.Pass, Observation: probe.Observation{
-			Endpoint: "api", TLS: &probe.TLSState{Version: "1.3", VerifiedChain: []probe.Certificate{{SHA256: "leaf-b"}}},
+			Endpoint: "api", TLS: &probe.TLSState{Version: "1.3", VerifiedChain: []probe.Certificate{
+				{SHA256: "leaf-b", SPKISHA256: "spki-b"}, {SHA256: "issuer-b"},
+			}},
 		},
 	}})
 	writeReportTestFile(t, beforePath, before)
@@ -480,6 +484,15 @@ func TestDiffCommandReportsRotationWithoutFailingGate(t *testing.T) {
 	if code != exitPass || stderr != "" || !strings.Contains(stdout, "CERTIFICATE ROTATION api") ||
 		!strings.Contains(stdout, "0 regression(s)") {
 		t.Fatalf("rotation diff exit=%d, stdout=%q, stderr=%q", code, stdout, stderr)
+	}
+	for _, expected := range []string{
+		"CERTIFICATE ROTATION api leaf_certificate_sha256: leaf-a -> leaf-b",
+		"CERTIFICATE ROTATION api leaf_spki_sha256: spki-a -> spki-b",
+		"CERTIFICATE ROTATION api issuer_sha256: issuer-a -> issuer-b",
+	} {
+		if !strings.Contains(stdout, expected) {
+			t.Errorf("rotation diff missing %q: %s", expected, stdout)
+		}
 	}
 }
 

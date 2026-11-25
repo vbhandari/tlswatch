@@ -200,8 +200,8 @@ func check(ctx context.Context, args []string, stdout, stderr io.Writer) (code i
 	if *concurrency < 1 || *concurrency > runner.MaxConcurrency {
 		return exitError, fmt.Errorf("check: -concurrency must be from 1 to %d", runner.MaxConcurrency)
 	}
-	if err := validateCheckOutputPaths(*profilePath, *databasePath, *reportPath, *junitPath, *sarifPath, *metricsPath); err != nil {
-		return exitError, err
+	if err := validateOutputPaths(*profilePath, *databasePath, *reportPath, *junitPath, *sarifPath, *metricsPath); err != nil {
+		return exitError, fmt.Errorf("check: %w", err)
 	}
 	targets, err := load(*profilePath)
 	if err != nil {
@@ -238,7 +238,7 @@ func (o checkOptions) writesStdout() bool {
 	return o.ReportPath == "-" || o.JUnitPath == "-" || o.SARIFPath == "-" || o.MetricsPath == "-"
 }
 
-func validateCheckOutputPaths(profilePath, databasePath string, paths ...string) error {
+func validateOutputPaths(profilePath, databasePath string, paths ...string) error {
 	seen := make(map[string]string)
 	stdoutCount := 0
 	names := []string{"-report", "-junit", "-sarif", "-metrics"}
@@ -252,7 +252,7 @@ func validateCheckOutputPaths(profilePath, databasePath string, paths ...string)
 		}
 		key, err := outputPathKey(input.path)
 		if err != nil {
-			return fmt.Errorf("check: resolve %s path: %w", input.name, err)
+			return fmt.Errorf("resolve %s path: %w", input.name, err)
 		}
 		if _, exists := reserved[key]; !exists {
 			reserved[key] = input.name
@@ -268,18 +268,18 @@ func validateCheckOutputPaths(profilePath, databasePath string, paths ...string)
 		}
 		key, err := outputPathKey(path)
 		if err != nil {
-			return fmt.Errorf("check: resolve %s output path: %w", names[index], err)
+			return fmt.Errorf("resolve %s output path: %w", names[index], err)
 		}
 		if input, exists := reserved[key]; exists {
-			return fmt.Errorf("check: %s output must not overwrite %s", names[index], input)
+			return fmt.Errorf("%s output must not overwrite %s", names[index], input)
 		}
 		if previous, exists := seen[key]; exists {
-			return fmt.Errorf("check: %s and %s outputs must use different files", previous, names[index])
+			return fmt.Errorf("%s and %s outputs must use different files", previous, names[index])
 		}
 		seen[key] = names[index]
 	}
 	if stdoutCount > 1 {
-		return errors.New("check: at most one report format may write to stdout")
+		return errors.New("at most one report format may write to stdout")
 	}
 	return nil
 }
@@ -400,7 +400,7 @@ func auditCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	if *profilePath == "" {
 		return exitError, errors.New("audit: -profiles is required")
 	}
-	if err := validateCheckOutputPaths(*profilePath, "", *reportPath); err != nil {
+	if err := validateOutputPaths(*profilePath, "", *reportPath); err != nil {
 		return exitError, fmt.Errorf("audit: %w", err)
 	}
 	file, err := profile.Load(*profilePath)
@@ -838,7 +838,7 @@ func writeDiffSummary(w io.Writer, result reportdiff.Document) error {
 		case reportdiff.Recovery:
 			line = fmt.Sprintf("RECOVERY %s: %s -> %s", target, change.Before, change.After)
 		case reportdiff.CertificateRotation:
-			line = fmt.Sprintf("CERTIFICATE ROTATION %s: %s -> %s", target, change.Before, change.After)
+			line = fmt.Sprintf("CERTIFICATE ROTATION %s %s: %s -> %s", target, change.Field, change.Before, change.After)
 		case reportdiff.TLSParameterShift:
 			line = fmt.Sprintf("TLS SHIFT %s %s: %s -> %s", target, change.Field, change.Before, change.After)
 		case reportdiff.EndpointAdded:
