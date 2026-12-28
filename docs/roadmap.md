@@ -161,7 +161,7 @@ Two blind spots limit HTTP-only single-socket checkers in real infrastructure:
 ### M15: Offline artifact inspection (`tlswatch inspect`) and regression diffing (`tlswatch diff`)
 
 **Status: implemented.** See [M15 evidence](README.md#m15-evidence) and the
-[CLI guide](../README.md#inspect-artifacts-and-compare-reports).
+[CLI guide](../README.md#examples).
 
 #### Domain concept
 Operators frequently debug certificate incidents *before* deploying files to a server, or inside CI pipelines reviewing certificate updates and change windows. Reusing TLS Watch's exact certificate-summary and comparison models offline bridges local file hygiene with live network probing.

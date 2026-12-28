@@ -18,7 +18,7 @@ M18 adds bounded concurrent checks and
 JUnit XML, SARIF, and OpenMetrics reports. M19 adds supervised continuous
 monitoring and transition webhooks. M20 adds an mTLS remote API and read-only
 explorer. M0 foundations are retained.
-See the root [README](../README.md#setup) for cross-platform setup and module
+See the root [README](../README.md#quick-start) for cross-platform setup and module
 inspection commands. Go 1.27.0 is the baseline; install its latest stable patch
 or a newer supported stable release.
 

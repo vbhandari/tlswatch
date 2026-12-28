@@ -8,8 +8,8 @@ permissions:
   contents: read
 
 jobs:
-  labcerts:
-    name: Lab certificates (${{ matrix.os }})
+  test:
+    name: Build and test (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:

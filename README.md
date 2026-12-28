@@ -1,5 +1,9 @@
 # TLS Watch
 
+[![CI](https://github.com/vbhandari/tlswatch/actions/workflows/ci.yml/badge.svg)](https://github.com/vbhandari/tlswatch/actions/workflows/ci.yml)
+[![Go 1.27+](https://img.shields.io/badge/Go-1.27%2B-00ADD8?logo=go&logoColor=white)](go.mod)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 **TLS Watch** is a cross-platform command-line tool, written in Go, that checks
 the TLS and mTLS posture of your endpoints and catches regressions over time.
 
